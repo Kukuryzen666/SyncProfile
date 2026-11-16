@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="100%" height="100%">
+  <defs>
+    <!-- Background Squircle Gradient matching Fatal-Clash dark navy/black -->
+    <linearGradient id="fatalBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#141722"/>
+      <stop offset="100%" stop-color="#0A0C11"/>
+    </linearGradient>
+
+    <!-- Vibrant Purple / Lavender Gradient for the 'F' -->
+    <linearGradient id="fatalPurple" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#E2B4FF"/>
+      <stop offset="35%" stop-color="#C77DFF"/>
+      <stop offset="70%" stop-color="#8A4FFF"/>
+      <stop offset="100%" stop-color="#6411A3"/>
+    </linearGradient>
+
+    <!-- Outer Squircle Border Gradient -->
+    <linearGradient id="borderGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#8A4FFF" stop-opacity="0.6"/>
+      <stop offset="100%" stop-color="#3A1C6A" stop-opacity="0.2"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Squircle Container -->
+  <rect x="25" y="25" width="462" height="462" rx="110" fill="url(#fatalBg)"/>
+  <rect x="25" y="25" width="462" height="462" rx="110" fill="none" stroke="url(#borderGrad)" stroke-width="4"/>
+
+  <!-- Subtle Ambient Glow under the F -->
+  <polygon points="137,130 373,130 311,192 193,192 193,242 318,242 263,297 193,297 193,325 137,381"
+           fill="none" stroke="#8A4FFF" stroke-width="16" stroke-linejoin="round" opacity="0.3"/>
+
+  <!-- Stylized Aerodynamic Fatal-Clash 'F' Monogram -->
+  <polygon points="137,130 373,130 311,192 193,192 193,242 318,242 263,297 193,297 193,325 137,381"
+           fill="url(#fatalPurple)"/>
+</svg>
