@@ -2,8 +2,8 @@
 
 import asyncio
 import gzip
-import http.client
 import json
+import re
 import threading
 import time
 import urllib.error
@@ -89,7 +89,7 @@ __id__ = "sync_profile_ayugram"
 __name__ = "SyncProfile [AyuGram]"
 __description__ = "Синхронизация кастомного профиля (цвета имени и реплаев, обложки, премиум эмодзи-статусы и фоновые узоры) для клиентов AyuGram."
 __author__ = "@kukuryzen666"
-__version__ = "10.3.31"
+__version__ = "10.3.32"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.3.3"
@@ -2184,26 +2184,6 @@ class Plugin(BasePlugin):
                     self._consecutive_errors = min(self._consecutive_errors + 1, 3)
             self._trim_memory_caches()
 
-    def _create_http_connection(
-        self,
-        timeout: float = 8.0,
-    ) -> Tuple[Union[http.client.HTTPSConnection, http.client.HTTPConnection], str]:
-        """Создает и возвращает переиспользуемое HTTPS/HTTP соединение и базовый путь URL."""
-        if ALLOW_CUSTOM_SERVER_CONFIG:
-            server_url = self.get_setting("server_url", DEFAULT_SERVER_URL).rstrip("/")
-        else:
-            server_url = DEFAULT_SERVER_URL.rstrip("/")
-        parsed = urllib.parse.urlparse(server_url)
-        scheme = (parsed.scheme or "https").lower()
-        host = parsed.hostname or parsed.netloc or urllib.parse.urlparse(DEFAULT_SERVER_URL).hostname
-        port = parsed.port
-        base_path = parsed.path.rstrip("/") if parsed.path else ""
-        if scheme == "http":
-            conn = http.client.HTTPConnection(host, port=port, timeout=timeout)
-        else:
-            conn = http.client.HTTPSConnection(host, port=port, timeout=timeout)
-        return conn, base_path
-
     def _api_request(
         self,
         method: str,
@@ -2213,10 +2193,9 @@ class Plugin(BasePlugin):
         timeout: float = 8.0,
         retries: int = 0,
         backoff_factor: float = 0.5,
-        connection: Optional[Union[http.client.HTTPConnection, http.client.HTTPSConnection]] = None,
     ) -> Tuple[int, Optional[Any], Optional[str]]:
         """Единый метод выполнения HTTP-запросов к серверу синхронизации с retry и backoff.
-        Поддерживает переиспользование connection (HTTP/HTTPS Keep-Alive) и сжатие gzip.
+        Поддерживает сжатие gzip.
         Возвращает кортеж: (status_code, parsed_data_or_none, error_message_or_none).
         """
         if ALLOW_CUSTOM_SERVER_CONFIG:
@@ -2246,92 +2225,46 @@ class Plugin(BasePlugin):
 
         while attempt < max_attempts:
             attempt += 1
-            if connection is not None:
-                try:
-                    parsed_url = urllib.parse.urlparse(server_url)
-                    base_path = parsed_url.path.rstrip("/") if parsed_url.path else ""
-                    req_path = f"{base_path}/{path.lstrip('/')}"
-                    connection.request(method.upper(), req_path, body=data_bytes, headers=headers)
-                    resp = connection.getresponse()
+            try:
+                req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method.upper())
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
                     status = resp.status
                     raw_bytes = resp.read()
+                    if isinstance(raw_bytes, bytes):
+                        content_encoding = (
+                            resp.headers.get("Content-Encoding", "").lower()
+                            if hasattr(resp, "headers") and hasattr(resp.headers, "get")
+                            else ""
+                        )
+                        if content_encoding == "gzip" or (len(raw_bytes) >= 2 and raw_bytes[:2] == b"\x1f\x8b"):
+                            try:
+                                raw_bytes = gzip.decompress(raw_bytes)
+                            except Exception:
+                                pass
+                        body = raw_bytes.decode("utf-8", errors="replace")
+                    else:
+                        body = str(raw_bytes)
 
-                    # Распаковка gzip при наличии сжатия
-                    content_encoding = (
-                        resp.getheader("Content-Encoding", "").lower()
-                        if hasattr(resp, "getheader")
-                        else ""
-                    )
-                    if content_encoding == "gzip" or (len(raw_bytes) >= 2 and raw_bytes[:2] == b"\x1f\x8b"):
-                        try:
-                            raw_bytes = gzip.decompress(raw_bytes)
-                        except Exception:
-                            pass
-                    body = raw_bytes.decode("utf-8", errors="replace")
                     parsed = None
                     if body.strip():
                         try:
                             parsed = json.loads(body)
                         except Exception:
                             parsed = body
-
-                    if status in (304, 400, 401, 403, 404):
-                        return (status, None, f"HTTP {status}")
-                    if status < 400:
-                        return (status, parsed, None)
-                    last_error = f"HTTP {status}"
-                    if attempt < max_attempts:
-                        time.sleep(backoff_factor * (2 ** (attempt - 1)))
-                except Exception as e:
-                    last_error = str(e)
-                    logger.debug(f"_api_request {method} {url} conn error (attempt {attempt}/{max_attempts}): {e}")
-                    try:
-                        connection.close()
-                    except Exception:
-                        pass
-                    if attempt < max_attempts:
-                        time.sleep(backoff_factor * (2 ** (attempt - 1)))
-            else:
-                try:
-                    req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method.upper())
-                    with urllib.request.urlopen(req, timeout=timeout) as resp:
-                        status = resp.status
-                        raw_bytes = resp.read()
-                        if isinstance(raw_bytes, bytes):
-                            content_encoding = (
-                                resp.headers.get("Content-Encoding", "").lower()
-                                if hasattr(resp, "headers") and hasattr(resp.headers, "get")
-                                else ""
-                            )
-                            if content_encoding == "gzip" or (len(raw_bytes) >= 2 and raw_bytes[:2] == b"\x1f\x8b"):
-                                try:
-                                    raw_bytes = gzip.decompress(raw_bytes)
-                                except Exception:
-                                    pass
-                            body = raw_bytes.decode("utf-8", errors="replace")
-                        else:
-                            body = str(raw_bytes)
-
-                        parsed = None
-                        if body.strip():
-                            try:
-                                parsed = json.loads(body)
-                            except Exception:
-                                parsed = body
-                        return (status, parsed, None)
-                except urllib.error.HTTPError as he:
-                    last_error = f"HTTP {he.code}"
-                    logger.debug(f"_api_request {method} {url} HTTP error: {he.code}")
-                    # HTTP 304, 400, 401, 403, 404 не требуют повтора
-                    if he.code in (304, 400, 401, 403, 404):
-                        return (he.code, None, last_error)
-                    if attempt < max_attempts:
-                        time.sleep(backoff_factor * (2 ** (attempt - 1)))
-                except Exception as e:
-                    last_error = str(e)
-                    logger.debug(f"_api_request {method} {url} error (attempt {attempt}/{max_attempts}): {e}")
-                    if attempt < max_attempts:
-                        time.sleep(backoff_factor * (2 ** (attempt - 1)))
+                    return (status, parsed, None)
+            except urllib.error.HTTPError as he:
+                last_error = f"HTTP {he.code}"
+                logger.debug(f"_api_request {method} {url} HTTP error: {he.code}")
+                # HTTP 304, 400, 401, 403, 404 не требуют повтора
+                if he.code in (304, 400, 401, 403, 404):
+                    return (he.code, None, last_error)
+                if attempt < max_attempts:
+                    time.sleep(backoff_factor * (2 ** (attempt - 1)))
+            except Exception as e:
+                last_error = str(e)
+                logger.debug(f"_api_request {method} {url} error (attempt {attempt}/{max_attempts}): {e}")
+                if attempt < max_attempts:
+                    time.sleep(backoff_factor * (2 ** (attempt - 1)))
 
         return (0, None, last_error or "Network error")
 
@@ -2558,136 +2491,26 @@ class Plugin(BasePlugin):
 
         threading.Thread(target=bg_prepare, daemon=True).start()
 
-    def push_specific_account(self, acc_idx: int, show_ui_bulletin: bool = True):
-        uid = 0
-        name = f"Аккаунт {acc_idx + 1}"
-        try:
-            from org.telegram.messenger import UserConfig
-            u_c = UserConfig.getInstance(acc_idx)
-            if u_c:
-                uid = int(u_c.getClientUserId() or 0)
-                cu = u_c.getCurrentUser()
-                if cu:
-                    name = str(getattr(cu, "first_name", "") or name)
-        except Exception:
-            pass
+    def _open_profile_bot(self, view: Any) -> None:
+        context = view.getContext()
 
-        if uid == 0:
-            if show_ui_bulletin:
-                bulletins.show_error(f"Не удалось определить Telegram ID для аккаунта {acc_idx + 1}")
-            return
-
-        # Инвалидируем кэш чтобы ui_apply применился после публикации
-        with self._sync_lock:
-            self._own_apply_cache.pop(uid, None)
-        payload = self._get_profile_dict_for_slot(acc_idx, uid)
-        def worker():
+        def open_link(username: str):
             try:
-                status, data, err = self._api_request(
-                    "POST",
-                    "api/profile",
-                    payload=payload,
-                    timeout=6.0,
-                    retries=2,
-                    backoff_factor=0.5,
-                )
-                if status == 200:
-                    with self._sync_lock:
-                        self._profiles_cache[uid] = payload
-                        self._cache_dirty = True
-                    self._update_snapshot()
-                    self._save_local_profiles_cache()
-                    self._apply_all_to_all_accounts()
-                    if show_ui_bulletin:
-                        bulletins.show_success(
-                            f"🚀 Профиль {name} (ID: {uid}) опубликован!\nЦвет: #{payload['name_color']} | Обложка: #{payload['profile_color']}"
-                        )
-                    return
-
-                if show_ui_bulletin:
-                    if status == 403:
-                        bulletins.show_error("Ошибка 403: Доступ запрещён.")
-                    elif status == 401:
-                        bulletins.show_error("Ошибка 401: Доступ к серверу синхронизации ограничен.")
-                    elif status > 0:
-                        bulletins.show_error(f"Ошибка сервера: {status}")
-                    else:
-                        bulletins.show_error(f"Сетевая ошибка: {err or 'Неизвестная ошибка'}")
-            except Exception as e:
-                logger.error(f"Ошибка отправки профиля: {e}")
-                if show_ui_bulletin:
-                    bulletins.show_error(f"Сетевая ошибка: {e}")
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def push_all_accounts(self, show_ui_bulletin: bool = True):
-        active_accs = self._get_active_accounts_data()
-        if not active_accs:
-            if show_ui_bulletin:
-                bulletins.show_error("Нет активных аккаунтов для отправки.")
-            return
-
-        # Инвалидируем кэш чтобы ui_apply применился после публикации
-        with self._sync_lock:
-            for acc in active_accs:
-                self._own_apply_cache.pop(acc.get("user_id", 0), None)
+                from org.telegram.messenger.browser import Browser
+                Browser.openUrl(context, f"https://t.me/{username}")
+            except Exception:
+                bulletins.show_error(f"Откройте @{username} в Telegram.")
 
         def worker():
-            success_count = 0
-            errors = []
-            conn = None
-            try:
-                conn, _ = self._create_http_connection(timeout=5.0)
-            except Exception as e:
-                logger.debug(f"Failed to create persistent connection for push_all_accounts: {e}")
-                conn = None
-
-            try:
-                for acc_info in active_accs:
-                    acc_idx = acc_info["acc_idx"]
-                    uid = acc_info["user_id"]
-                    name = acc_info["name"]
-                    payload = self._get_profile_dict_for_slot(acc_idx, uid)
-                    status, data, err = 0, None, None
-                    try:
-                        status, data, err = self._api_request(
-                            "POST",
-                            "api/profile",
-                            payload=payload,
-                            timeout=5.0,
-                            retries=1,
-                            backoff_factor=0.5,
-                            connection=conn,
-                        )
-                    except Exception as e:
-                        err = str(e)
-
-                    if status == 200:
-                        success_count += 1
-                        with self._sync_lock:
-                            self._profiles_cache[uid] = payload
-                            self._cache_dirty = True
-                    else:
-                        errors.append(f"{name}: {err or f'HTTP {status}'}")
-            finally:
-                if conn is not None:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
-
-            if success_count > 0:
-                self._update_snapshot()
-                self._save_local_profiles_cache()
-                self._apply_all_to_all_accounts()
-
-            if show_ui_bulletin:
-                if success_count == len(active_accs):
-                    bulletins.show_success(f"🎉 Все аккаунты ({success_count}) успешно опубликованы на сервере!")
-                elif success_count > 0:
-                    bulletins.show_info(f"Опубликовано {success_count}/{len(active_accs)}. Ошибки:\n" + "\n".join(errors))
-                else:
-                    bulletins.show_error(f"Не удалось опубликовать ни один аккаунт:\n" + "\n".join(errors))
+            status, data, _ = self._api_request("GET", "api/telegram", timeout=6.0)
+            if status != 200 or not isinstance(data, dict):
+                bulletins.show_error("Не удалось получить ссылку на бота SyncProfile.")
+                return
+            username = data.get("username")
+            if not isinstance(username, str) or not re.fullmatch(r"[A-Za-z0-9_]{5,32}", username):
+                bulletins.show_info("Бот SyncProfile пока недоступен.")
+                return
+            run_on_ui_thread(lambda: open_link(username))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -3497,11 +3320,11 @@ class Plugin(BasePlugin):
                 on_click=lambda view: self.sync_delta_updates_from_server(show_bulletin=True),
             ),
             Text(
-                text="🚀 Опубликовать все аккаунты",
-                subtext="Отправить настройки и цвета всех активных аккаунтов на сервер в один клик",
-                icon="msg_send",
+                text="Изменить профиль в боте",
+                subtext="Цвета, узоры и статус, которые видят другие пользователи SyncProfile",
+                icon="msg_link",
                 accent=True,
-                on_click=lambda view: self.push_all_accounts(show_ui_bulletin=True),
+                on_click=self._open_profile_bot,
             ),
             Text(
                 text="🧹 Сбросить кэш и перекачать базу",
@@ -3543,13 +3366,6 @@ class Plugin(BasePlugin):
 
             items.extend([
                 Divider(text=section_title),
-                Text(
-                    text=f"🚀 Опубликовать профиль {name}",
-                    subtext=f"Отправить цвета и узоры для ID {uid} на сервер",
-                    icon="msg_send",
-                    accent=True,
-                    on_click=lambda view, a=acc_idx: self.push_specific_account(a, show_ui_bulletin=True),
-                ),
                 Switch(
                     key=f"slot_{acc_idx}_premium",
                     text=f"Telegram Premium [{name}]",

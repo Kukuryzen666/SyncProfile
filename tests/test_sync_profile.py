@@ -1002,9 +1002,9 @@ class TestSyncProfileVideoAndLogic(unittest.TestCase):
             items = plugin.create_settings()
 
             texts = [item[1].get("text", "") for item in items if isinstance(item, tuple) and item[0] == "Text"]
-            # Verify 3 meaningful actions: sync, push all, and clear/reset cache
             self.assertTrue(any("Синхронизировать с сервером" in t for t in texts))
-            self.assertTrue(any("Опубликовать все аккаунты" in t for t in texts))
+            self.assertIn("Изменить профиль в боте", texts)
+            self.assertFalse(any("Опубликовать" in t for t in texts))
             self.assertTrue(any("Сбросить кэш" in t for t in texts))
             # Verify duplicate full download button is removed
             self.assertFalse(any("Полная пересинхронизация базы" in t for t in texts))
@@ -2071,30 +2071,23 @@ class TestSyncProfileVideoAndLogic(unittest.TestCase):
                 except Exception:
                     pass
 
-    def test_push_all_accounts_parallel(self):
-        """Тест: push_all_accounts выполняет отправку параллельно и обновляет snapshot."""
-        import time
+    def test_open_profile_bot_only_uses_validated_telegram_username(self):
         for mod_file in ("sync_ayugram.plugin", "sync_exteragram.plugin"):
             module = load_plugin_module(mod_file)
             plugin = module.Plugin()
-
-            plugin._get_active_accounts_data = lambda: [
-                {"acc_idx": 0, "user_id": 111, "name": "Acc1"},
-                {"acc_idx": 1, "user_id": 222, "name": "Acc2"},
-            ]
-            plugin._get_profile_dict_for_slot = lambda idx, uid: {"user_id": uid, "name_color": idx + 1}
-            plugin._api_request = lambda method, path, **kwargs: (200, {"status": "ok"}, None)
-
-            plugin.push_all_accounts(show_ui_bulletin=False)
-            for _ in range(50):
-                if 111 in plugin._profiles_cache and 222 in plugin._profiles_cache:
-                    break
-                time.sleep(0.05)
-
-            self.assertIn(111, plugin._profiles_cache)
-            self.assertIn(222, plugin._profiles_cache)
-            self.assertIn(111, plugin._profiles_snapshot)
-            self.assertIn(222, plugin._profiles_snapshot)
+            view = MagicMock()
+            browser = types.SimpleNamespace(Browser=MagicMock())
+            with unittest.mock.patch.dict(sys.modules, {"org.telegram.messenger.browser": browser}), \
+                    unittest.mock.patch.object(module.threading, "Thread", side_effect=lambda target, daemon: types.SimpleNamespace(start=target)):
+                plugin._api_request = MagicMock(return_value=(200, {"username": "SyncProfileBot"}, None))
+                plugin._open_profile_bot(view)
+                plugin._api_request.assert_called_once_with("GET", "api/telegram", timeout=6.0)
+                browser.Browser.openUrl.assert_called_once_with(view.getContext(), "https://t.me/SyncProfileBot")
+                browser.Browser.openUrl.reset_mock()
+                for invalid in (None, "other.example/path"):
+                    plugin._api_request.return_value = (200, {"username": invalid}, None)
+                    plugin._open_profile_bot(view)
+                browser.Browser.openUrl.assert_not_called()
 
     def test_is_user_and_is_chat_fast_paths(self):
         """Тест: fast-path классификация TL_user, TL_chat, TL_channel без рефлексии."""
@@ -2805,45 +2798,18 @@ class TestSingleSourceAndAuditResolutions(unittest.TestCase):
             self.assertIs(res_mixed[2], plain_ents[1])
             self.assertEqual(getattr(res_mixed[1], "document_id", 0), 99999)
 
-    def test_api_request_connection_reuse_and_gzip_support(self):
-        """Тест: _api_request поддерживает переиспользование HTTPSConnection и декодирование gzip."""
+    def test_api_request_decodes_gzip(self):
         import gzip
         for plugin_file in ("sync_ayugram.plugin", "sync_exteragram.plugin"):
             module = load_plugin_module(plugin_file)
             plugin = module.Plugin()
-
-            class MockHTTPResponse:
-                def __init__(self, status, raw_bytes, headers_dict):
-                    self.status = status
-                    self._data = raw_bytes
-                    self._headers = headers_dict
-                def read(self):
-                    return self._data
-                def getheader(self, name, default=None):
-                    return self._headers.get(name.lower(), self._headers.get(name, default))
-
-            class MockPersistentConnection:
-                def __init__(self):
-                    self.requests = []
-                    self.closed = False
-                def request(self, method, url, body=None, headers=None):
-                    self.requests.append((method, url, body, headers))
-                def getresponse(self):
-                    raw = json.dumps({"gzip_ok": True}).encode("utf-8")
-                    compressed = gzip.compress(raw)
-                    return MockHTTPResponse(200, compressed, {"content-encoding": "gzip"})
-                def close(self):
-                    self.closed = True
-
-            mock_conn = MockPersistentConnection()
-            status, data, err = plugin._api_request("POST", "api/test", payload={"foo": "bar"}, connection=mock_conn)
-            self.assertEqual(status, 200)
-            self.assertEqual(data, {"gzip_ok": True})
-            self.assertIsNone(err)
-            self.assertEqual(len(mock_conn.requests), 1)
-            method, path, body, headers = mock_conn.requests[0]
-            self.assertEqual(method, "POST")
-            self.assertEqual(headers.get("Accept-Encoding"), "gzip")
+            response = MagicMock(status=200, headers={"Content-Encoding": "gzip"})
+            response.read.return_value = gzip.compress(b'{"gzip_ok": true}')
+            response.__enter__.return_value = response
+            with unittest.mock.patch.object(module.urllib.request, "urlopen", return_value=response) as urlopen:
+                status, data, err = plugin._api_request("GET", "api/test")
+            self.assertEqual((status, data, err), (200, {"gzip_ok": True}, None))
+            self.assertEqual(urlopen.call_args.args[0].get_header("Accept-encoding"), "gzip")
 
     def test_hook_diagnostics_tracking(self):
         """Проверяет счётчик зарегистрированных хуков и сброс при unhook."""

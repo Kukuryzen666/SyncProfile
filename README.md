@@ -1,6 +1,6 @@
 # ⭐ SyncProfile — Синхронизация профилей для AyuGram и exteraGram
 
-[![Version](https://img.shields.io/badge/version-10.3.31-blue.svg?style=for-the-badge)](https://github.com/Kukuryzen666/SyncProfile/releases/latest)
+[![Version](https://img.shields.io/badge/version-10.3.32-blue.svg?style=for-the-badge)](https://github.com/Kukuryzen666/SyncProfile/releases/latest)
 [![Clients](https://img.shields.io/badge/Clients-AyuGram%20%7C%20exteraGram-8A2BE2.svg?style=for-the-badge)](https://github.com/Kukuryzen666/SyncProfile)
 [![Server](https://img.shields.io/badge/Server-sync.six--seven.win-0088cc.svg?style=for-the-badge)](https://sync.six-seven.win)
 
@@ -53,8 +53,8 @@
 
 ### Шаг 3: Настройте профиль
 1. Перейдите в *Настройки -> Плагины -> SyncProfile*.
-2. Выберите цвета и узоры (или нажмите **«✨ Считать из локального Premium»** для автоимпорта).
-3. Нажмите **«🚀 Опубликовать профиль»** (или **«🚀 Опубликовать все аккаунты»**).
+2. Откройте **«Изменить профиль в боте»** и нажмите **«Старт»** в личном чате.
+3. Выберите поле и отправьте значение от нужного Telegram-аккаунта. Локальные настройки отображения доступны в плагине.
 
 ---
 
