@@ -9,7 +9,7 @@ from unittest.mock import MagicMock
 # Mock exteraGram / Android environment modules
 android_utils_mock = types.ModuleType("android_utils")
 android_utils_mock.log = MagicMock()
-android_utils_mock.run_on_ui_thread = lambda fn: fn()
+android_utils_mock.run_on_ui_thread = lambda fn, delay=0: fn()
 sys.modules["android_utils"] = android_utils_mock
 
 base_plugin_mock = types.ModuleType("base_plugin")
@@ -625,6 +625,36 @@ class TestSyncProfileVideoAndLogic(unittest.TestCase):
             if old_ayugram:
                 sys.modules["com.radolyn.ayugram"] = old_ayugram
 
+    def test_ayugram_ensure_local_premium(self):
+        module = load_plugin_module("sync_ayugram.plugin")
+        plugin = module.Plugin()
+
+        class MockAyuConfig:
+            localPremium = False
+            sendPremiumEmoji = False
+            saved = False
+            @classmethod
+            def saveConfig(cls):
+                cls.saved = True
+
+        old_ayu = sys.modules.get("com.radolyn.ayugram")
+        try:
+            fake_mod = types.ModuleType("com.radolyn.ayugram")
+            fake_mod.AyuConfig = MockAyuConfig
+            sys.modules["com.radolyn.ayugram"] = fake_mod
+            module._AYU_VALID_ATTRS = None
+
+            plugin._ensure_local_premium()
+            self.assertTrue(MockAyuConfig.localPremium)
+            self.assertTrue(MockAyuConfig.sendPremiumEmoji)
+            self.assertTrue(MockAyuConfig.saved)
+        finally:
+            if old_ayu:
+                sys.modules["com.radolyn.ayugram"] = old_ayu
+            else:
+                sys.modules.pop("com.radolyn.ayugram", None)
+            module._AYU_VALID_ATTRS = None
+
     def test_ayugram_own_account_sets_premium(self):
         module = load_plugin_module("sync_ayugram.plugin")
         plugin = module.Plugin()
@@ -659,7 +689,7 @@ class TestSyncProfileVideoAndLogic(unittest.TestCase):
         self.assertTrue(user_other.premium)
         self.assertEqual(user_other.color.color, 2)
 
-    def test_exteragram_own_account_sets_premium(self):
+    def test_exteragram_own_account_preserves_server_premium(self):
         module = load_plugin_module("sync_exteragram.plugin")
         plugin = module.Plugin()
 
@@ -674,13 +704,16 @@ class TestSyncProfileVideoAndLogic(unittest.TestCase):
             }
             plugin._update_snapshot()
 
-            user_own = MockUser(uid=555)
-            user_own.premium = False
+            for official_premium in (False, True):
+                user_own = MockUser(uid=555)
+                user_own.premium = official_premium
+                user_own.flags = 0x10000000 if official_premium else 0
 
-            plugin._patch_user_tl_object(user_own)
-            # On exteraGram, own account gets premium=True
-            self.assertTrue(user_own.premium)
-            self.assertEqual(user_own.color.color, 3)
+                plugin._patch_user_tl_object(user_own)
+
+                self.assertEqual(user_own.premium, official_premium)
+                self.assertEqual(bool(user_own.flags & 0x10000000), official_premium)
+                self.assertEqual(user_own.color.color, 3)
         finally:
             if old_ayugram:
                 sys.modules["com.radolyn.ayugram"] = old_ayugram
@@ -862,7 +895,7 @@ class TestSyncProfileVideoAndLogic(unittest.TestCase):
         self.assertEqual(converted[0].offset, 3)
         self.assertEqual(converted[0].length, 2)
 
-    def test_ayugram_on_send_message_hook_pass_through(self):
+    def test_ayugram_on_send_message_hook_converts_emojis(self):
         module = load_plugin_module("sync_ayugram.plugin")
         plugin = module.Plugin()
 
@@ -874,9 +907,9 @@ class TestSyncProfileVideoAndLogic(unittest.TestCase):
         custom_emoji = MockTLRPC.TL_messageEntityCustomEmoji(0, 2, 777888999)
         params = MockSendParams("Hello", [custom_emoji])
         res = plugin.on_send_message_hook(0, params)
-        self.assertEqual(res.strategy, module.HookStrategy.DEFAULT)
-        # Entities must remain completely untouched in AyuGram
-        self.assertIs(params.entities[0], custom_emoji)
+        self.assertEqual(res.strategy, module.HookStrategy.MODIFY)
+        self.assertIsInstance(params.entities[0], MockTLRPC.TL_messageEntityTextUrl)
+        self.assertEqual(params.entities[0].url, "tg://emoji?id=777888999")
 
     def test_exteragram_on_send_message_hook(self):
         module = load_plugin_module("sync_exteragram.plugin")
@@ -911,6 +944,34 @@ class TestSyncProfileVideoAndLogic(unittest.TestCase):
         self.assertEqual(res.strategy, module.HookStrategy.MODIFY)
         self.assertIsInstance(params.entities[0], MockTLRPC.TL_messageEntityTextUrl)
         self.assertEqual(params.entities[0].url, "tg://emoji?id=1122334455")
+
+    def test_exteragram_local_emoji_hook_respects_account_premium_and_setting(self):
+        from unittest.mock import patch
+
+        module = load_plugin_module("sync_exteragram.plugin")
+        plugin = module.Plugin()
+        method = MagicMock()
+        method.getName.return_value = "canUseLocalPremiumEmojis"
+        method.getParameterTypes.return_value = [object()]
+        locale_utils = types.SimpleNamespace(getDeclaredMethods=lambda: [method])
+        plugin.hook_method = MagicMock()
+
+        with patch.object(module, "find_class", return_value=None), patch.object(module, "_find_class_cached", return_value=locale_utils):
+            plugin._register_xposed_hooks()
+        hook = plugin.hook_method.call_args.args[1]
+
+        for enabled, premium, native_result in ((True, False, False), (True, True, False), (True, False, True), (False, False, False)):
+            with self.subTest(enabled=enabled, premium=premium, native_result=native_result):
+                plugin._extera_local_premium_enabled = enabled
+                param = MagicMock(args=[1])
+                param.getResult.return_value = native_result
+                config = types.SimpleNamespace(isPremium=lambda: premium)
+                with patch.object(MockUserConfig, "getInstance", return_value=config):
+                    hook.after_hooked_method(param)
+                if enabled and not premium and not native_result:
+                    param.setResult.assert_called_once_with(True)
+                else:
+                    param.setResult.assert_not_called()
 
     def test_exteragram_convert_emojis_to_and_from_urls(self):
         module = load_plugin_module("sync_exteragram.plugin")
@@ -1113,24 +1174,29 @@ class TestSyncProfileVideoAndLogic(unittest.TestCase):
             self.assertTrue(sync_db_called[0][1])
 
     def test_on_app_event_resume(self):
+        from unittest.mock import patch
+
         for fname in ["sync_ayugram.plugin", "sync_exteragram.plugin"]:
             module = load_plugin_module(fname)
             plugin = module.Plugin()
+            plugin.sync_delta_updates_from_server = MagicMock()
+            plugin._apply_all_to_all_accounts = MagicMock()
+            plugin.set_setting("auto_sync_interval", 1)
 
-            delta_sync_called = []
-            plugin.sync_delta_updates_from_server = lambda show_bulletin=False: delta_sync_called.append(show_bulletin)
+            def start_inline(target, **kwargs):
+                return types.SimpleNamespace(start=target)
 
-            # 1. Last sync timestamp was recent -> no sync needed
-            import time
-            plugin.set_setting("_last_sync_timestamp", int(time.time()))
-            plugin.set_setting("auto_sync_interval", 1)  # 120s
-            plugin.on_app_event(module.AppEvent.RESUME)
-            self.assertEqual(len(delta_sync_called), 0)
+            with patch.object(module, "HAS_ZWYLIB", False), patch.object(module.threading, "Thread", side_effect=start_inline) as thread:
+                plugin.set_setting("_last_sync_timestamp", int(module.time.time()))
+                plugin.on_app_event(module.AppEvent.START)
+                plugin._apply_all_to_all_accounts.assert_called_once_with()
+                plugin.sync_delta_updates_from_server.assert_not_called()
 
-            # 2. Last sync timestamp was 15 minutes ago (expired) -> triggers sync
-            plugin.set_setting("_last_sync_timestamp", int(time.time()) - 900)
-            plugin.on_app_event(module.AppEvent.RESUME)
-            self.assertEqual(len(delta_sync_called), 1)
+                plugin.set_setting("_last_sync_timestamp", 0)
+                plugin.on_app_event(module.AppEvent.RESUME)
+                plugin._apply_all_to_all_accounts.assert_called_with()
+                plugin.sync_delta_updates_from_server.assert_called_once_with(show_bulletin=False)
+                self.assertEqual(thread.call_count, 2)
 
     def test_ayugram_video_avatar_hooks_registered(self):
         class MockParamType:
@@ -1351,8 +1417,7 @@ class TestSyncProfileVideoAndLogic(unittest.TestCase):
             module.TLRPC = MockTLRPC
 
             # 1. Test pre_request_hook:
-            # - In exteraGram: converts TL_messageEntityCustomEmoji -> TL_messageEntityTextUrl
-            # - In AyuGram: does NOT intercept outgoing messages (pass-through / DEFAULT)
+            # Converts TL_messageEntityCustomEmoji -> TL_messageEntityTextUrl in both clients
             class MockSendMessageRequest:
                 def __init__(self):
                     self.entities = [MockTLRPC.TL_messageEntityCustomEmoji(0, 2, 9988776655)]
@@ -1360,19 +1425,13 @@ class TestSyncProfileVideoAndLogic(unittest.TestCase):
 
             req = MockSendMessageRequest()
             res = plugin.pre_request_hook("messages.sendMessage", 0, req)
-            if mod_file == "sync_exteragram.plugin":
-                self.assertEqual(res.strategy, module.HookStrategy.MODIFY)
-                self.assertEqual(len(req.entities), 1)
-                self.assertIsInstance(req.entities[0], MockTLRPC.TL_messageEntityTextUrl)
-                self.assertEqual(req.entities[0].url, "tg://emoji?id=9988776655")
-            else:
-                self.assertEqual(res.strategy, module.HookStrategy.DEFAULT)
-                self.assertEqual(len(req.entities), 1)
-                self.assertIsInstance(req.entities[0], MockTLRPC.TL_messageEntityCustomEmoji)
+            self.assertEqual(res.strategy, module.HookStrategy.MODIFY)
+            self.assertEqual(len(req.entities), 1)
+            self.assertIsInstance(req.entities[0], MockTLRPC.TL_messageEntityTextUrl)
+            self.assertEqual(req.entities[0].url, "tg://emoji?id=9988776655")
 
             # 2. Test post_request_hook / on_update_hook:
-            # - In exteraGram: converts tg://emoji?id=... back to TL_messageEntityCustomEmoji
-            # - In AyuGram: leaves messages untouched for native Local Premium engine
+            # Converts tg://emoji?id=... back to TL_messageEntityCustomEmoji in both clients
             class MockMessage:
                 def __init__(self):
                     self.entities = [MockTLRPC.TL_messageEntityTextUrl(0, 2, "tg://emoji?id=9988776655")]
@@ -1384,13 +1443,9 @@ class TestSyncProfileVideoAndLogic(unittest.TestCase):
             upd = MockUpdate()
             res_upd = plugin.on_update_hook("updateNewMessage", 0, upd)
             self.assertEqual(res_upd.strategy, module.HookStrategy.DEFAULT)
-            if mod_file == "sync_exteragram.plugin":
-                self.assertEqual(len(upd.message.entities), 1)
-                self.assertIsInstance(upd.message.entities[0], MockTLRPC.TL_messageEntityCustomEmoji)
-                self.assertEqual(upd.message.entities[0].document_id, 9988776655)
-            else:
-                self.assertEqual(len(upd.message.entities), 1)
-                self.assertIsInstance(upd.message.entities[0], MockTLRPC.TL_messageEntityTextUrl)
+            self.assertEqual(len(upd.message.entities), 1)
+            self.assertIsInstance(upd.message.entities[0], MockTLRPC.TL_messageEntityCustomEmoji)
+            self.assertEqual(upd.message.entities[0].document_id, 9988776655)
 
     def test_prevent_folder_reset_hooks_and_is_premium(self):
         """Тест регистрации и работы хуков защиты от сброса папок («Все чаты»)."""
@@ -1571,8 +1626,7 @@ class TestSyncProfileVideoAndLogic(unittest.TestCase):
             st_zero = module._build_emoji_status(0)
             self.assertIsNone(st_zero)
 
-    def test_lazy_jit_patching_replaces_heavy_put_hooks(self):
-        """Тест: ленивый JIT-патчинг видимых ячеек через GetUserHook/GetChatHook вместо тяжелых Put-хуков."""
+    def test_only_single_object_hooks_handle_dialog_loading(self):
         for mod_file in ("sync_ayugram.plugin", "sync_exteragram.plugin"):
             module = load_plugin_module(mod_file)
             plugin = module.Plugin()
@@ -1621,8 +1675,8 @@ class TestSyncProfileVideoAndLogic(unittest.TestCase):
             # Data-load put hooks MUST be registered
             self.assertIn("PutUserHook", hook_classes)
             self.assertIn("PutChatHook", hook_classes)
-            self.assertIn("PutUsersHook", hook_classes)
-            self.assertIn("PutChatsHook", hook_classes)
+            self.assertNotIn("PutUsersHook", hook_classes)
+            self.assertNotIn("PutChatsHook", hook_classes)
 
             # Full profile hooks are safely registered
             self.assertIn("GetUserFullHook", hook_classes)
@@ -1923,11 +1977,11 @@ class TestSyncProfileVideoAndLogic(unittest.TestCase):
 
             plugin._trim_memory_caches()
 
-            self.assertEqual(len(plugin._video_checked_uids), 0)
-            self.assertEqual(len(plugin._video_checked_chat_ids), 0)
+            self.assertEqual(len(plugin._video_checked_uids), 1000)
+            self.assertEqual(len(plugin._video_checked_chat_ids), 500)
 
     def test_trim_memory_caches_extended(self):
-        """Тест: _trim_memory_caches сбрасывает/подрезает расширенные кэши."""
+        """Тест: _trim_memory_caches сбрасывает/подрезает расширенные кэши до порогов."""
         for mod_file in ("sync_ayugram.plugin", "sync_exteragram.plugin"):
             module = load_plugin_module(mod_file)
             plugin = module.Plugin()
@@ -1944,9 +1998,12 @@ class TestSyncProfileVideoAndLogic(unittest.TestCase):
 
             plugin._trim_memory_caches()
 
-            self.assertEqual(len(plugin._video_checked_uids), 0)
-            self.assertEqual(len(plugin._video_checked_chat_ids), 0)
-            self.assertEqual(len(module._PATCHED_MSGS), 0)
+            self.assertEqual(len(plugin._video_checked_uids), 1000)
+            self.assertEqual(len(plugin._video_checked_chat_ids), 500)
+            self.assertEqual(len(module._PATCHED_MSGS), 2000)
+            self.assertEqual(len(module._USER_CLASS_CACHE), 100)
+            self.assertEqual(len(module._CHAT_CLASS_CACHE), 100)
+            self.assertEqual(len(module._EMOJI_DOC_ID_CACHE), 500)
 
     def test_patch_message_entities_composite_key(self):
         """Тест: _patch_message_entities использует composite key (dialog_id, msg_id)."""
@@ -2115,10 +2172,10 @@ class TestSyncProfileVideoAndLogic(unittest.TestCase):
 
             plugin._trim_memory_caches()
 
-            self.assertEqual(len(plugin._video_checked_uids), 0)
-            self.assertEqual(len(plugin._video_checked_chat_ids), 0)
-            self.assertEqual(len(module._PATCHED_MSGS), 0)
-            self.assertEqual(len(module._FIND_CLASS_CACHE), 0)
+            self.assertEqual(len(plugin._video_checked_uids), 1000)
+            self.assertEqual(len(plugin._video_checked_chat_ids), 500)
+            self.assertEqual(len(module._PATCHED_MSGS), 2000)
+            self.assertEqual(len(module._FIND_CLASS_CACHE), 200)
 
     def test_custom_emoji_bidirectional_conversion_and_input_entities(self):
         """Тест: конвертация кастомных эмодзи поддерживает как TL_messageEntityCustomEmoji, так и TL_inputMessageEntityCustomEmoji."""
@@ -2187,6 +2244,124 @@ class TestProfileApplyGuarantees(unittest.TestCase):
         os.chdir(self.old_cwd)
         import shutil
         shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def test_targeted_refresh_preserves_full_refresh_and_empty_filters(self):
+        from unittest.mock import patch
+        for plugin_file in ("sync_ayugram.plugin", "sync_exteragram.plugin"):
+            module = load_plugin_module(plugin_file)
+            plugin = module.Plugin()
+            plugin._profiles_snapshot = {101: {}, 102: {}}
+            plugin._chats_snapshot = {201: {}, 202: {}}
+            user, chat = MockUser(101), MockChat(201)
+            mc = types.SimpleNamespace(
+                getUsers=MagicMock(return_value={101: user}),
+                getChats=MagicMock(return_value={201: chat}),
+                getUser=MagicMock(),
+                getChat=MagicMock(),
+            )
+            plugin._patch_user_tl_object = MagicMock()
+            plugin._patch_chat_tl_object = MagicMock()
+            with patch.object(MockMessagesController, "getInstance", return_value=mc), patch.object(MockUserConfig, "getInstance", return_value=MockUserConfigInstance()), patch.object(MockUserConfig, "MAX_ACCOUNT_COUNT", 1):
+                plugin._refresh_loaded_telegram_objects({101}, {201})
+                plugin._patch_user_tl_object.assert_called_once_with(user)
+                plugin._patch_chat_tl_object.assert_called_once_with(chat)
+                plugin._refresh_loaded_telegram_objects(set(), set())
+                self.assertEqual(plugin._patch_user_tl_object.call_count, 1)
+                self.assertEqual(plugin._patch_chat_tl_object.call_count, 1)
+                plugin._refresh_loaded_telegram_objects()
+                self.assertEqual(plugin._patch_user_tl_object.call_count, 2)
+                self.assertEqual(plugin._patch_chat_tl_object.call_count, 2)
+                mc.getUser.assert_not_called()
+                mc.getChat.assert_not_called()
+
+    def test_delta_refresh_is_dispatched_with_changed_ids(self):
+        from unittest.mock import patch
+        for plugin_file in ("sync_ayugram.plugin", "sync_exteragram.plugin"):
+            module = load_plugin_module(plugin_file)
+            plugin = module.Plugin()
+            plugin._api_request = MagicMock(return_value=(200, {"profiles": {"101": {"name_color": 3}}, "chats": {"201": {"name_color": 4}}, "sync_time": 99}, None))
+            plugin._save_local_profiles_cache = MagicMock()
+            plugin._refresh_loaded_telegram_objects = MagicMock()
+            tasks = []
+            with patch.object(module, "run_on_ui_thread", side_effect=tasks.append):
+                plugin._sync_delta_worker(False)
+            plugin._refresh_loaded_telegram_objects.assert_not_called()
+            self.assertEqual(len(tasks), 1)
+            tasks[0]()
+            plugin._refresh_loaded_telegram_objects.assert_called_once_with({101}, {201})
+            self.assertEqual(plugin.get_setting("_last_sync_timestamp"), 99)
+
+            version = plugin._cache_version
+            plugin._api_request.return_value[1]["sync_time"] = 100
+            with patch.object(module, "run_on_ui_thread", side_effect=tasks.append):
+                plugin._sync_delta_worker(False)
+            self.assertEqual(len(tasks), 1)
+            self.assertEqual(plugin._cache_version, version)
+            self.assertEqual(plugin.get_setting("_last_sync_timestamp"), 100)
+            plugin._save_local_profiles_cache.assert_called_once_with()
+
+    def test_cached_refresh_yields_and_stops_on_unload(self):
+        from unittest.mock import patch
+
+        module = load_plugin_module("sync_exteragram.plugin")
+        plugin = module.Plugin()
+        users = {uid: MockUser(uid) for uid in (101, 102, 103)}
+        plugin._profiles_snapshot = dict.fromkeys(users)
+        plugin._patch_user_tl_object = MagicMock()
+        controller = types.SimpleNamespace(getUsers=lambda: users)
+        timer = types.SimpleNamespace(monotonic=MagicMock(side_effect=(0, 0.004, 1, 1.004)))
+        with patch.object(MockMessagesController, "getInstance", return_value=controller), patch.object(MockUserConfig, "getInstance", return_value=MockUserConfigInstance()), patch.object(module, "time", timer), patch.object(module, "run_on_ui_thread") as schedule:
+            plugin._refresh_loaded_telegram_objects()
+            plugin._patch_user_tl_object.assert_called_once_with(users[101])
+            callback, delay = schedule.call_args.args
+            self.assertGreater(delay, 0)
+            callback()
+            self.assertEqual(plugin._patch_user_tl_object.call_count, 2)
+            plugin._stop_event.set()
+            schedule.call_args.args[0]()
+            self.assertEqual(plugin._patch_user_tl_object.call_count, 2)
+
+    def test_apply_skips_unchanged_profiles_and_supports_forced_refresh(self):
+        from unittest.mock import patch
+        for plugin_file in ("sync_ayugram.plugin", "sync_exteragram.plugin"):
+            module = load_plugin_module(plugin_file)
+            plugin = module.Plugin()
+            plugin._get_active_accounts_data = MagicMock(return_value=[{"acc_idx": 0, "user_id": 101}])
+            profile = {"user_id": 101, "name_color": 3, "premium": True}
+            plugin._get_profile_dict_for_slot = MagicMock(side_effect=lambda *args: dict(profile))
+            plugin._refresh_loaded_telegram_objects = MagicMock()
+            plugin._sync_local_ayuconfig = MagicMock()
+            tasks = []
+            def thread_factory(target, **kwargs):
+                return types.SimpleNamespace(start=target)
+            with patch.object(module.threading, "Thread", side_effect=thread_factory), patch.object(module, "run_on_ui_thread", side_effect=tasks.append):
+                plugin._apply_all_to_all_accounts()
+                self.assertEqual(len(tasks), 1)
+                plugin._refresh_loaded_telegram_objects.assert_not_called()
+                tasks.pop()()
+                plugin._refresh_loaded_telegram_objects.assert_called_with({101}, set())
+                version, snapshot = plugin._cache_version, plugin._profiles_snapshot
+                plugin._cache_dirty = False
+                plugin._apply_all_to_all_accounts()
+                self.assertEqual(tasks, [])
+                self.assertEqual(plugin._cache_version, version)
+                self.assertIs(plugin._profiles_snapshot, snapshot)
+                self.assertFalse(plugin._cache_dirty)
+                profile["name_color"] = 4
+                plugin._apply_all_to_all_accounts()
+                self.assertEqual(len(tasks), 1)
+                tasks.pop()()
+                self.assertEqual(plugin._profiles_snapshot[101]["name_color"], 4)
+                plugin._apply_all_to_all_accounts(force=True)
+                self.assertEqual(len(tasks), 1)
+                tasks.pop()()
+                plugin._refresh_loaded_telegram_objects.assert_called_with(None, None)
+                # Server-side cache changes must still be replaced with local settings.
+                plugin._profiles_cache[101] = {"name_color": 6}
+                plugin._apply_all_to_all_accounts()
+                self.assertEqual(len(tasks), 1)
+                tasks.pop()()
+                self.assertEqual(plugin._profiles_snapshot[101]["name_color"], 4)
 
     def test_refresh_loaded_telegram_objects_updates_memory(self):
         for name in ("sync_ayugram", "sync_exteragram"):
@@ -2338,9 +2513,7 @@ class TestProfileApplyGuarantees(unittest.TestCase):
             # Must execute safely without touching inactive account 1
             plugin._refresh_loaded_telegram_objects()
 
-    def test_all_overloads_hooked_and_live_updates_patched(self):
-        """Тест: регистрация хуков не пропускает перегрузки с разным числом параметров,
-        а on_updates_hook гарантированно патчит входящих пользователей и чаты."""
+    def test_single_object_overloads_and_live_updates_are_patched(self):
         for name in ("sync_ayugram", "sync_exteragram"):
             plugin_mod = load_plugin_module(f"{name}.plugin")
             plugin = plugin_mod.Plugin()
@@ -2378,12 +2551,11 @@ class TestProfileApplyGuarantees(unittest.TestCase):
 
             plugin._register_xposed_hooks()
 
-            # All 10 overloads must be hooked without skipping
-            self.assertEqual(len(hooked_calls), 10)
+            self.assertEqual(len(hooked_calls), 7)
             put_user_hooks = [h for h in hooked_calls if h[0] == "putUser"]
             self.assertEqual(len(put_user_hooks), 2)
             put_users_hooks = [h for h in hooked_calls if h[0] == "putUsers"]
-            self.assertEqual(len(put_users_hooks), 2)
+            self.assertEqual(len(put_users_hooks), 0)
 
             # Test live on_updates_hook
             target_uid = 445566
@@ -2450,6 +2622,242 @@ class TestProfileApplyGuarantees(unittest.TestCase):
         self.assertTrue(res_full)
         self.assertIsNotNone(main_full_obj.color)
         self.assertEqual(main_full_obj.color.color, 4)
+
+class TestSingleSourceAndAuditResolutions(unittest.TestCase):
+    def test_single_source_and_version_match(self):
+        """Проверяет, что шаблон существует, а версии и контент плагинов синхронизированы."""
+        root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        template_path = os.path.join(root, "src", "sync_profile.template.py")
+        self.assertTrue(os.path.exists(template_path))
+
+        from build_plugins import process_target, extract_version
+        with open(template_path, "r", encoding="utf-8") as f:
+            template_content = f.read()
+
+        ver_tmpl = extract_version(template_content)
+        self.assertNotEqual(ver_tmpl, "unknown")
+
+        mod_ayu = load_plugin_module("sync_ayugram.plugin")
+        mod_ext = load_plugin_module("sync_exteragram.plugin")
+
+        self.assertEqual(mod_ayu.__version__, ver_tmpl)
+        self.assertEqual(mod_ext.__version__, ver_tmpl)
+
+        # Проверяем, что генератор воспроизводит оба файла без рассинхрона
+        gen_ayu = process_target(template_content, "AYUGRAM")
+        gen_ext = process_target(template_content, "EXTERAGRAM")
+
+        with open(os.path.join(root, "sync_ayugram.plugin"), "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), gen_ayu)
+
+        with open(os.path.join(root, "sync_exteragram.plugin"), "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), gen_ext)
+
+    def test_double_lifecycle_reload(self):
+        """Проверяет корректность двойного цикла unload -> load -> unload -> load."""
+        for plugin_file in ("sync_ayugram.plugin", "sync_exteragram.plugin"):
+            module = load_plugin_module(plugin_file)
+            plugin = module.Plugin()
+
+            # Первая загрузка
+            plugin.on_plugin_load()
+            self.assertTrue(plugin._is_running)
+            self.assertFalse(plugin._stop_event.is_set())
+
+            # Выгрузка
+            plugin.on_plugin_unload()
+            self.assertFalse(plugin._is_running)
+            self.assertTrue(plugin._stop_event.is_set())
+            self.assertEqual(len(plugin._xposed_unhooks), 0)
+            self.assertEqual(plugin._hooks_registered_count, 0)
+
+            # Вторая загрузка (апдейт на лету)
+            plugin.on_plugin_load()
+            self.assertTrue(plugin._is_running)
+            self.assertFalse(plugin._stop_event.is_set())
+
+            # Финальная выгрузка для очистки
+            plugin.on_plugin_unload()
+            self.assertFalse(plugin._is_running)
+            self.assertTrue(plugin._stop_event.is_set())
+
+    def test_active_account_cache_invalidation_on_switch(self):
+        """Проверяет инвалидацию кэша аккаунтов при смене selectedAccount."""
+        for plugin_file in ("sync_ayugram.plugin", "sync_exteragram.plugin"):
+            module = load_plugin_module(plugin_file)
+            plugin = module.Plugin()
+
+            from org.telegram.messenger import UserConfig
+            UserConfig.getInstance(0).isClientActivated = lambda: True
+            UserConfig.getInstance(1).isClientActivated = lambda: True
+
+            MockUserConfig.selectedAccount = 0
+            accs1 = plugin._get_active_accounts_data()
+            curr1 = [a for a in accs1 if a["is_current"]]
+            self.assertTrue(len(curr1) > 0)
+            self.assertEqual(curr1[0]["acc_idx"], 0)
+
+            # Смена аккаунта в клиенте
+            MockUserConfig.selectedAccount = 1
+            # Должно мгновенно распознать смену без ожидания TTL
+            accs2 = plugin._get_active_accounts_data()
+            curr2 = [a for a in accs2 if a["is_current"]]
+            self.assertTrue(len(curr2) > 0)
+            self.assertEqual(curr2[0]["acc_idx"], 1)
+
+            # Сброс обратно
+            MockUserConfig.selectedAccount = 0
+
+    def test_trim_cache_unified_dict_and_set(self):
+        """Тест: _trim_cache выполняет FIFO-вытеснение как для dict, так и для set."""
+        for plugin_file in ("sync_ayugram.plugin", "sync_exteragram.plugin"):
+            module = load_plugin_module(plugin_file)
+
+            # 1. Dict FIFO trim
+            d = {f"k{i}": i for i in range(10)}
+            module._trim_cache(d, 6)
+            self.assertEqual(len(d), 6)
+            self.assertEqual(list(d.keys()), ["k4", "k5", "k6", "k7", "k8", "k9"])
+
+            # 2. Set partial trim
+            s = set(range(10))
+            module._trim_cache(s, 6)
+            self.assertEqual(len(s), 6)
+
+            # 3. No-op within bounds
+            module._trim_cache(s, 10)
+            self.assertEqual(len(s), 6)
+
+    def test_trim_cache_only_iterates_overflow(self):
+        for plugin_file in ("sync_ayugram.plugin", "sync_exteragram.plugin"):
+            module = load_plugin_module(plugin_file)
+            for cache_type in (dict, set):
+                class CountingCache(cache_type):
+                    visited = 0
+
+                    def __iter__(self):
+                        for key in super().__iter__():
+                            self.visited += 1
+                            yield key
+
+                cache = CountingCache.fromkeys(range(1000)) if cache_type is dict else CountingCache(range(1000))
+                module._trim_cache(cache, 999)
+                self.assertEqual(len(cache), 999)
+                self.assertEqual(cache.visited, 1)
+                if cache_type is dict:
+                    self.assertNotIn(0, cache)
+
+    def test_own_account_detected_by_cache_or_telegram_self_flag(self):
+        for plugin_file in ("sync_ayugram.plugin", "sync_exteragram.plugin"):
+            module = load_plugin_module(plugin_file)
+            for cached, native_self in ((True, False), (False, True), (False, False)):
+                with self.subTest(plugin=plugin_file, cached=cached, native_self=native_self):
+                    plugin = module.Plugin()
+                    plugin._own_uids_cache = {555} if cached else set()
+                    plugin._profiles_cache[555] = {"user_id": 555, "name_color": 3, "premium": True}
+                    plugin._update_snapshot()
+                    module._get_current_active_user_id = MagicMock()
+                    user = MockUser(uid=555)
+                    user.self = native_self
+                    self.assertTrue(plugin._patch_user_tl_object(user))
+                    module._get_current_active_user_id.assert_not_called()
+                    self.assertEqual(user.color.color, 3)
+                    self.assertEqual(user.premium, not (cached or native_self))
+                    self.assertEqual(bool(user.flags & 0x10000000), user.premium)
+
+    def test_full_user_own_account_skips_active_lookup(self):
+        module = load_plugin_module("sync_exteragram.plugin")
+        for cached in (True, False):
+            plugin = module.Plugin()
+            plugin._own_uids_cache = {555} if cached else set()
+            module._get_current_active_user_id = MagicMock(return_value=555)
+            full_user = MockFullUser(uid=555)
+            full_user.user = None
+            self.assertTrue(plugin._patch_full_user_tl_object(full_user, 555))
+            self.assertEqual(module._get_current_active_user_id.call_count, 0 if cached else 1)
+
+    def test_emoji_converters_single_pass_lazy_allocation(self):
+        """Тест: конвертеры эмодзи выполняют однопроходную ленивую обработку без лишних аллокаций."""
+        for plugin_file in ("sync_ayugram.plugin", "sync_exteragram.plugin"):
+            module = load_plugin_module(plugin_file)
+
+            class DummyEntity:
+                def __init__(self, offset, length, url=None):
+                    self.offset = offset
+                    self.length = length
+                    self.url = url
+
+            # Без эмодзи - должен возвращаться ровно тот же объект (исходный список) без копирования
+            plain_ents = [DummyEntity(0, 5, "https://google.com"), DummyEntity(6, 10, None)]
+            res1 = module._convert_text_urls_to_custom_emojis(plain_ents)
+            self.assertIs(res1, plain_ents)
+
+            res2 = module._convert_custom_emojis_to_text_urls(plain_ents)
+            self.assertIs(res2, plain_ents)
+
+            # С эмодзи URL - лениво создаётся новый список, нетронутые элементы сохраняются
+            emoji_ent = DummyEntity(11, 2, "tg://emoji?id=99999")
+            mixed_ents = [plain_ents[0], emoji_ent, plain_ents[1]]
+            res_mixed = module._convert_text_urls_to_custom_emojis(mixed_ents)
+            self.assertIsNot(res_mixed, mixed_ents)
+            self.assertEqual(len(res_mixed), 3)
+            self.assertIs(res_mixed[0], plain_ents[0])
+            self.assertIs(res_mixed[2], plain_ents[1])
+            self.assertEqual(getattr(res_mixed[1], "document_id", 0), 99999)
+
+    def test_api_request_connection_reuse_and_gzip_support(self):
+        """Тест: _api_request поддерживает переиспользование HTTPSConnection и декодирование gzip."""
+        import gzip
+        for plugin_file in ("sync_ayugram.plugin", "sync_exteragram.plugin"):
+            module = load_plugin_module(plugin_file)
+            plugin = module.Plugin()
+
+            class MockHTTPResponse:
+                def __init__(self, status, raw_bytes, headers_dict):
+                    self.status = status
+                    self._data = raw_bytes
+                    self._headers = headers_dict
+                def read(self):
+                    return self._data
+                def getheader(self, name, default=None):
+                    return self._headers.get(name.lower(), self._headers.get(name, default))
+
+            class MockPersistentConnection:
+                def __init__(self):
+                    self.requests = []
+                    self.closed = False
+                def request(self, method, url, body=None, headers=None):
+                    self.requests.append((method, url, body, headers))
+                def getresponse(self):
+                    raw = json.dumps({"gzip_ok": True}).encode("utf-8")
+                    compressed = gzip.compress(raw)
+                    return MockHTTPResponse(200, compressed, {"content-encoding": "gzip"})
+                def close(self):
+                    self.closed = True
+
+            mock_conn = MockPersistentConnection()
+            status, data, err = plugin._api_request("POST", "api/test", payload={"foo": "bar"}, connection=mock_conn)
+            self.assertEqual(status, 200)
+            self.assertEqual(data, {"gzip_ok": True})
+            self.assertIsNone(err)
+            self.assertEqual(len(mock_conn.requests), 1)
+            method, path, body, headers = mock_conn.requests[0]
+            self.assertEqual(method, "POST")
+            self.assertEqual(headers.get("Accept-Encoding"), "gzip")
+
+    def test_hook_diagnostics_tracking(self):
+        """Проверяет счётчик зарегистрированных хуков и сброс при unhook."""
+        for plugin_file in ("sync_ayugram.plugin", "sync_exteragram.plugin"):
+            module = load_plugin_module(plugin_file)
+            plugin = module.Plugin()
+
+            plugin._register_xposed_hooks()
+            self.assertTrue(plugin._hooks_registration_attempted)
+            self.assertGreaterEqual(plugin._hooks_registered_count, 0)
+
+            plugin._unregister_xposed_hooks()
+            self.assertEqual(plugin._hooks_registered_count, 0)
+            self.assertEqual(len(plugin._xposed_unhooks), 0)
 
 if __name__ == "__main__":
     unittest.main()

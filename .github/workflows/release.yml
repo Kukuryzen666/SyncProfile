@@ -22,7 +22,7 @@ jobs:
           python-version: "3.11"
 
       - name: Validate plugin editions
-        run: python build_plugins.py
+        run: python build_plugins.py --check
 
       - name: Extract Release Notes
         run: |

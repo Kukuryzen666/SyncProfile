@@ -1,12 +1,15 @@
 # -*- coding: utf-8 -*-
 
 import asyncio
+import gzip
+import http.client
 import json
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from itertools import islice
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 from android_utils import log as android_log, run_on_ui_thread
@@ -84,15 +87,15 @@ except Exception:
 
 __id__ = "sync_profile_exteragram"
 __name__ = "SyncProfile [exteraGram]"
-__description__ = "Синхронизация кастомного профиля и встроенный Local Premium (отправка и отображение кастомных эмодзи, повышенные лимиты, премиум стикеры/реакции) для клиентов exteraGram."
+__description__ = "Синхронизация кастомного профиля, отправка и отображение кастомных эмодзи для клиентов exteraGram."
 __author__ = "@Kukuryzen"
-__version__ = "10.3.27"
+__version__ = "10.3.31"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.3.3"
 __requirements__ = []
 
-DEFAULT_SERVER_URL = "https://sync.efn.mom"
+DEFAULT_SERVER_URL = "https://sync.six-seven.win"
 DEFAULT_SECRET_COOKIE = "36cbbc089c4c01bfbe97b33bdf431f63324e0ad0280b7166"
 DEFAULT_NAME_BG_EMOJI = ""
 DEFAULT_PROFILE_BG_EMOJI = ""
@@ -192,6 +195,24 @@ def _safe_int(val: Any, default: int = 0) -> int:
         return int(s)
     except Exception:
         return default
+
+def _trim_cache(cache: Union[dict, set], max_size: int):
+    """FIFO/частичное вытеснение — удаляем старые записи если кэш вырос сверх лимита.
+    Поддерживает dict (FIFO по порядку вставки) и set (частичный discard первых overflow элементов)."""
+    if not cache or len(cache) <= max_size:
+        return
+    overflow = len(cache) - max_size
+    try:
+        if isinstance(cache, set):
+            to_remove = list(islice(cache, overflow))
+            for item in to_remove:
+                cache.discard(item)
+        elif isinstance(cache, dict):
+            keys_to_del = list(islice(cache, overflow))
+            for k in keys_to_del:
+                cache.pop(k, None)
+    except Exception:
+        pass
 
 # Кэши результатов _is_user / _is_chat по имени класса.
 # Chaquopy: hasattr() на Java-объекте — рефлексия JVM (~10-50µs каждый вызов).
@@ -301,6 +322,22 @@ def _get_class_methods(cls_obj: Any) -> List[Any]:
 
 def _is_ayugram() -> bool:
     return False
+
+def _get_current_active_user_id() -> int:
+    try:
+        from org.telegram.messenger import UserConfig
+        selected = getattr(UserConfig, "selectedAccount", 0)
+        u_cfg = UserConfig.getInstance(selected)
+        if u_cfg:
+            uid = u_cfg.getClientUserId()
+            if uid:
+                return int(uid)
+            cu = u_cfg.getCurrentUser()
+            if cu:
+                return int(getattr(cu, "id", 0) or 0)
+    except Exception:
+        pass
+    return 0
 
 # Кэш TL_peerColor объектов: (color_id, bg_emoji_id) → TL_peerColor.
 # Избегает создание новых Java-объектов на каждый getUser() вызов при прокрутке.
@@ -464,45 +501,34 @@ def _convert_custom_emojis_to_text_urls(entities: Any) -> Any:
         if count == 0:
             return entities
 
-        # ── Fast-path pre-check: есть ли кастомные эмодзи ──
-        has_custom_emoji = False
-        for i in range(count):
-            ent = entities[i] if is_py_list else (entities.get(i) if is_java_list else entities[i])
-            if ent is not None and _get_entity_doc_id(ent) != 0:
-                has_custom_emoji = True
-                break
-
-        if not has_custom_emoji:
-            return entities
-
         global TLRPC
-        if TLRPC is None:
-            try:
-                from org.telegram.tgnet import TLRPC as _TLRPC
-                TLRPC = _TLRPC
-            except Exception:
-                pass
-
-        if TLRPC is None:
-            return entities
-
-        modified = False
-        new_list = []
+        new_list = None
         for i in range(count):
             ent = entities[i] if is_py_list else (entities.get(i) if is_java_list else entities[i])
-            if ent is not None:
-                doc_id_val = _get_entity_doc_id(ent)
-                if doc_id_val != 0:
-                    tu = TLRPC.TL_messageEntityTextUrl()
-                    tu.offset = int(getattr(ent, "offset", 0) or 0)
-                    tu.length = int(getattr(ent, "length", 0) or 0)
-                    tu.url = f"tg://emoji?id={doc_id_val}"
-                    new_list.append(tu)
-                    modified = True
-                    continue
-            new_list.append(ent)
+            doc_id_val = _get_entity_doc_id(ent) if ent is not None else 0
+            if doc_id_val != 0:
+                if new_list is None:
+                    if TLRPC is None:
+                        try:
+                            from org.telegram.tgnet import TLRPC as _TLRPC
+                            TLRPC = _TLRPC
+                        except Exception:
+                            pass
+                    if TLRPC is None:
+                        return entities
+                    new_list = []
+                    for j in range(i):
+                        prev = entities[j] if is_py_list else (entities.get(j) if is_java_list else entities[j])
+                        new_list.append(prev)
+                tu = TLRPC.TL_messageEntityTextUrl()
+                tu.offset = int(getattr(ent, "offset", 0) or 0)
+                tu.length = int(getattr(ent, "length", 0) or 0)
+                tu.url = f"tg://emoji?id={doc_id_val}"
+                new_list.append(tu)
+            elif new_list is not None:
+                new_list.append(ent)
 
-        if not modified:
+        if new_list is None:
             return entities
 
         if is_py_list:
@@ -517,7 +543,7 @@ def _convert_custom_emojis_to_text_urls(entities: Any) -> Any:
         except Exception:
             return new_list
     except Exception as e:
-        log(f"SyncProfile: error converting custom emojis to text urls: {e}")
+        logger.debug(f"_convert_custom_emojis_to_text_urls error: {e}")
         return entities
 
 def _convert_text_urls_to_custom_emojis(entities: Any) -> Any:
@@ -533,49 +559,39 @@ def _convert_text_urls_to_custom_emojis(entities: Any) -> Any:
         if count == 0:
             return entities
 
-        # ── Fast-path: проверяем наличие URL ──
-        has_emoji_url = False
+        global TLRPC
+        new_list = None
         for i in range(count):
             ent = entities[i] if is_py_list else (entities.get(i) if is_java_list else entities[i])
+            doc_id = None
             if ent is not None:
                 url = getattr(ent, "url", None)
                 if url and "emoji" in str(url):
-                    has_emoji_url = True
-                    break
-
-        if not has_emoji_url:
-            return entities
-
-        global TLRPC
-        if TLRPC is None:
-            try:
-                from org.telegram.tgnet import TLRPC as _TLRPC
-                TLRPC = _TLRPC
-            except Exception:
-                pass
-
-        if TLRPC is None:
-            return entities
-
-        modified = False
-        new_list = []
-        for i in range(count):
-            ent = entities[i] if is_py_list else (entities.get(i) if is_java_list else entities[i])
-            if ent is not None:
-                url = getattr(ent, "url", None)
-                if url:
                     doc_id = _extract_emoji_doc_id_from_url(str(url))
-                    if doc_id and doc_id > 0:
-                        ce = TLRPC.TL_messageEntityCustomEmoji()
-                        ce.offset = int(getattr(ent, "offset", 0) or 0)
-                        ce.length = int(getattr(ent, "length", 0) or 0)
-                        ce.document_id = int(doc_id)
-                        new_list.append(ce)
-                        modified = True
-                        continue
-            new_list.append(ent)
 
-        if not modified:
+            if doc_id and doc_id > 0:
+                if new_list is None:
+                    if TLRPC is None:
+                        try:
+                            from org.telegram.tgnet import TLRPC as _TLRPC
+                            TLRPC = _TLRPC
+                        except Exception:
+                            pass
+                    if TLRPC is None:
+                        return entities
+                    new_list = []
+                    for j in range(i):
+                        prev = entities[j] if is_py_list else (entities.get(j) if is_java_list else entities[j])
+                        new_list.append(prev)
+                ce = TLRPC.TL_messageEntityCustomEmoji()
+                ce.offset = int(getattr(ent, "offset", 0) or 0)
+                ce.length = int(getattr(ent, "length", 0) or 0)
+                ce.document_id = int(doc_id)
+                new_list.append(ce)
+            elif new_list is not None:
+                new_list.append(ent)
+
+        if new_list is None:
             return entities
 
         if is_py_list:
@@ -616,7 +632,7 @@ def _patch_message_entities(msg: Any):
                 msg.entities = new_ents
         if msg_id != 0:
             if len(_PATCHED_MSGS) > 5000:
-                _PATCHED_MSGS.clear()
+                _trim_cache(_PATCHED_MSGS, 4000)
             _PATCHED_MSGS.add(msg_key)
     except Exception:
         pass
@@ -644,10 +660,6 @@ def _patch_messages_in_response(obj: Any):
     except Exception:
         pass
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Класс плагина
-# ─────────────────────────────────────────────────────────────────────────────
-
 class Plugin(BasePlugin):
     """SyncProfile — плагин синхронизации кастомных цветов и эмодзи-статусов профиля."""
 
@@ -656,36 +668,48 @@ class Plugin(BasePlugin):
 
     def __init__(self):
         super().__init__()
+        # 1. Кэши данных и синхронизация
         self._profiles_cache: Dict[int, Dict[str, Any]] = {}
         self._chats_cache: Dict[int, Dict[str, Any]] = {}
-        self._profiles_snapshot: Dict[int, Dict[str, Any]] = {}
-        self._chats_snapshot: Dict[int, Dict[str, Any]] = {}
-        self._handled_uids: set = set()
-        self._handled_cids: set = set()
-        self._cache_version: int = 1
-        self._patch_cache: Dict[int, Any] = {}
         self._sync_lock = threading.Lock()
         self._sync_op_lock = threading.Lock()
+        # Lock-free snapshot для быстрого O(1) чтения из UI-потока без локов
+        self._profiles_snapshot: Dict[int, Dict[str, Any]] = {}
+        self._chats_snapshot: Dict[int, Dict[str, Any]] = {}
+        self._cache_dirty: bool = False
+        self._cache_version: int = 1
+        self._is_running: bool = True
+        self._stop_event = threading.Event()
         self._last_sync_time: float = 0.0
         self._consecutive_errors: int = 0
-        self._is_running: bool = False
-        self._stop_event = threading.Event()
-        self._cache_dirty: bool = False
-        self._last_shown_bulletin: Tuple[int, float] = (0, 0.0)
+        self._sync_in_progress: bool = False
+
+        # 2. Reflection и хуки
         self._xposed_unhooks: List[Any] = []
-        self._video_checked_uids: set = set()
-        self._video_avatar_uids: set = set()
-        self._video_checked_chat_ids: set = set()
+        self._hooks_registered_count: int = 0
+        self._hooks_registration_attempted: bool = False
+        self._json_cache_file: Optional[Any] = None
         self._last_selected_message: Optional[Any] = None
+
+        # 3. Множества трекинга и фильтрации
+        self._video_avatar_uids: set = set()
+        self._video_checked_uids: set = set()
+        self._video_checked_chat_ids: set = set()
+        self._handled_uids: set = set()
+        self._handled_cids: set = set()
+        self._patch_cache: Dict[int, Any] = {}
+        self._own_apply_cache: Dict[int, Any] = {}
+
+        # 4. Аккаунты и UI
         self._active_accounts_count: int = 1
         self._own_uids_cache: set = set()
         self._own_slots_cache: Dict[int, int] = {}
-        self._extera_local_premium_enabled: bool = True
-        self._sync_in_progress: bool = False
+        self._show_badge_in_about: bool = True
+        self._last_shown_bulletin: Tuple[int, float] = (0, 0.0)
         self._cached_active_accs: Optional[List[Dict[str, Any]]] = None
         self._cached_active_accs_time: float = 0.0
-        self._own_apply_cache: Dict[int, Tuple] = {}
-        self._json_cache_file: Optional[JsonCacheFile] = None
+        self._last_selected_acc: int = 0
+        self._extera_local_premium_enabled: bool = True
         if HAS_ZWYLIB:
             try:
                 self._json_cache_file = JsonCacheFile("sync_profiles_cache.json", default={}, compress=True)
@@ -695,6 +719,7 @@ class Plugin(BasePlugin):
     def on_plugin_load(self):
         logger.info(f"SyncProfile v{__version__}: Загрузка (ZwyLib: {'Включен' if HAS_ZWYLIB else 'Не установлен'})...")
         self._is_running = True
+        self._stop_event.clear()
         self._extera_local_premium_enabled = bool(self.get_setting("extera_local_premium", True))
         global TLRPC
         if TLRPC is None:
@@ -713,26 +738,21 @@ class Plugin(BasePlugin):
                     _STATIC_PEER_COLORS[c] = pc
                 except Exception:
                     pass
+        active_accs = self._get_active_accounts_data(force=True)
         self._load_local_profiles_cache()
         self._auto_import_from_official_tg_premium()
         self._ensure_local_premium()
         self._sync_local_ayuconfig()
-
-        active_accs = self._get_active_accounts_data()
         with self._sync_lock:
             for acc_info in active_accs:
                 acc_idx = acc_info.get("acc_idx", 0)
                 my_uid = acc_info.get("user_id", 0)
                 if my_uid > 0:
                     self._profiles_cache[my_uid] = self._get_profile_dict_for_slot(acc_idx, my_uid)
-        self._update_snapshot()
-
-        self._own_uids_cache = {acc["user_id"] for acc in active_accs if acc.get("user_id", 0) > 0}
-
         self._register_menu_items()
         self._register_xposed_hooks()
         try:
-            self._apply_all_to_all_accounts()
+            self._apply_all_to_all_accounts(force=True)
         except Exception:
             pass
 
@@ -930,7 +950,6 @@ class Plugin(BasePlugin):
             log(f"SyncProfile: pre_request_hook error: {e}")
         return HookResult(strategy=HookStrategy.DEFAULT)
 
-
     def on_update_hook(self, update_name: str, account: int, update: Any) -> HookResult:
         """Перехват одиночных Update."""
         if not update:
@@ -961,11 +980,7 @@ class Plugin(BasePlugin):
                     if HAS_ZWYLIB:
                         async_manager.run_task(self._async_sync_delta_updates(show_bulletin=False))
                     else:
-                        threading.Thread(
-                            target=self.sync_delta_updates_from_server,
-                            kwargs={"show_bulletin": False},
-                            daemon=True,
-                        ).start()
+                        self.sync_delta_updates_from_server(show_bulletin=False)
 
     def on_plugin_unload(self):
         self._is_running = False
@@ -1120,8 +1135,18 @@ class Plugin(BasePlugin):
 
     def _get_active_accounts_data(self, force: bool = False) -> List[Dict[str, Any]]:
         now = time.time()
+        try:
+            from org.telegram.messenger import UserConfig
+            curr_selected = getattr(UserConfig, "selectedAccount", 0)
+        except Exception:
+            curr_selected = 0
+
+        if curr_selected != getattr(self, "_last_selected_acc", 0):
+            force = True
+            self._last_selected_acc = curr_selected
+
         with self._sync_lock:
-            if not force and self._cached_active_accs is not None and (now - self._cached_active_accs_time) < 300.0:
+            if not force and self._cached_active_accs is not None and (now - self._cached_active_accs_time) < 60.0:
                 return list(self._cached_active_accs)
 
         accounts = []
@@ -1361,19 +1386,9 @@ class Plugin(BasePlugin):
             with self._sync_lock:
                 profile = self._profiles_cache.get(uid)
 
-        is_my_acc = (uid in self._own_uids_cache) if self._own_uids_cache else False
-
-        # 4. Если пользователя нет в базе SyncProfile и это не наш аккаунт — мгновенно запоминаем и выходим (0 JNI вызовов)
-        if not profile and not is_my_acc:
-            try:
-                u._sp_v = (cur_ver, 0)
-            except Exception:
-                pass
-            return False
-
         if not profile:
-            if is_my_acc:
-                slot_idx = getattr(self, "_own_slots_cache", {}).get(uid, 0)
+            if uid in self._own_uids_cache or getattr(u, "self", False):
+                slot_idx = self._own_slots_cache.get(uid, 0)
                 profile = self._get_profile_dict_for_slot(slot_idx, uid)
             if not profile:
                 try:
@@ -1463,13 +1478,14 @@ class Plugin(BasePlugin):
                     u.emoji_status = None
                 new_flags &= ~0x40000000
 
-            # 4. Премиум статус
-            if prem:
-                if not getattr(u, "premium", False):
-                    u.premium = True
-                new_flags |= 0x10000000  # FLAG_PREMIUM (1 << 28 в flags TLRPC.User)
-            else:
-                new_flags &= ~0x10000000
+            # Смена Premium текущего аккаунта запускает пересборку папок в UserConfig.
+            if uid not in self._own_uids_cache and not getattr(u, "self", False):
+                if prem:
+                    if not getattr(u, "premium", False):
+                        u.premium = True
+                    new_flags |= 0x10000000  # FLAG_PREMIUM (1 << 28 в flags TLRPC.User)
+                else:
+                    new_flags &= ~0x10000000
 
             if new_flags != cur_flags:
                 u.flags = new_flags
@@ -1502,10 +1518,12 @@ class Plugin(BasePlugin):
         if profile is None:
             with self._sync_lock:
                 profile = self._profiles_cache.get(uid)
-
         if not profile:
-            own_uids = getattr(self, "_own_uids_cache", None)
-            if own_uids and uid in own_uids:
+            is_own = uid in getattr(self, "_own_uids_cache", ())
+            if not is_own:
+                curr_active_uid = _get_current_active_user_id()
+                is_own = curr_active_uid > 0 and uid == curr_active_uid
+            if is_own:
                 slot_idx = getattr(self, "_own_slots_cache", {}).get(uid, 0)
                 profile = self._get_profile_dict_for_slot(slot_idx, uid)
 
@@ -1759,16 +1777,19 @@ class Plugin(BasePlugin):
             logger.debug(f"_patch_full_chat_tl_object error for cid={cid}: {e}")
             return False
 
-    def _refresh_loaded_telegram_objects(self):
-        """Проактивно обновляет уже загруженные в память MessagesController
-        объекты пользователей и чатов, присутствующих в базе SyncProfile (O(K_profiles), <0.05 мс).
-        Вызывается на UI-потоке после загрузки кэша или завершения синхронизации."""
-        try:
+    def _refresh_loaded_telegram_objects(self, updated_uids: Optional[Set[int]] = None, updated_cids: Optional[Set[int]] = None):
+        """Применяет профиль к объектам из кэша клиента на UI-потоке."""
+        snap_profiles = self._profiles_snapshot if updated_uids is None else updated_uids
+        snap_chats = self._chats_snapshot if updated_cids is None else updated_cids
+        if not snap_profiles and not snap_chats:
+            return
+
+        def refresh_objects():
             from org.telegram.messenger import MessagesController, UserConfig
-            snap_profiles = getattr(self, "_profiles_snapshot", None)
-            snap_chats = getattr(self, "_chats_snapshot", None)
-            if not snap_profiles and not snap_chats:
-                return
+            try:
+                from java.lang import Long
+            except ImportError:
+                Long = int
 
             max_acc = getattr(UserConfig, "MAX_ACCOUNT_COUNT", 4)
             for acc_idx in range(max_acc):
@@ -1780,58 +1801,45 @@ class Plugin(BasePlugin):
                     if not mc:
                         continue
 
-                    if snap_profiles:
-                        users_map = getattr(mc, "users", None)
-                        for uid in list(snap_profiles.keys()):
-                            try:
-                                u = None
-                                if users_map is not None:
-                                    try:
-                                        from java.lang import Long as _JLong
-                                        u = users_map.get(_JLong(int(uid)))
-                                    except Exception:
-                                        try:
-                                            u = users_map.get(int(uid))
-                                        except Exception:
-                                            pass
-                                if u is None:
-                                    u = self._safe_get_user(mc, int(uid))
-                                if u is not None:
-                                    self._patch_user_tl_object(u)
-                            except Exception:
-                                pass
-
-                    if snap_chats:
-                        chats_map = getattr(mc, "chats", None)
-                        for cid in list(snap_chats.keys()):
-                            try:
-                                c = None
-                                if chats_map is not None:
-                                    try:
-                                        from java.lang import Long as _JLong
-                                        c = chats_map.get(_JLong(int(cid)))
-                                    except Exception:
-                                        try:
-                                            c = chats_map.get(int(cid))
-                                        except Exception:
-                                            pass
-                                if c is None:
-                                    try:
-                                        from java.lang import Long as _JLong
-                                        c = mc.getChat(_JLong(int(cid)))
-                                    except Exception:
-                                        try:
-                                            c = mc.getChat(int(cid))
-                                        except Exception:
-                                            pass
-                                if c is not None:
-                                    self._patch_chat_tl_object(c)
-                            except Exception:
-                                pass
+                    for ids, getter_name, field_name, patch_object in (
+                        (snap_profiles, "getUsers", "users", self._patch_user_tl_object),
+                        (snap_chats, "getChats", "chats", self._patch_chat_tl_object),
+                    ):
+                        if not ids:
+                            continue
+                        try:
+                            getter = getattr(mc, getter_name, None)
+                            cached = getter() if getter else getattr(mc, field_name, None)
+                            if cached is None:
+                                continue
+                            for object_id in ids:
+                                try:
+                                    obj = cached.get(Long(object_id))
+                                except TypeError:
+                                    obj = cached.get(int(object_id))
+                                if obj is not None:
+                                    patch_object(obj)
+                                yield
+                        except Exception as e:
+                            logger.debug(f"_refresh_loaded_telegram_objects {field_name}: {e}")
                 except Exception:
                     pass
-        except Exception as e:
-            logger.debug(f"_refresh_loaded_telegram_objects error: {e}")
+
+        pending = refresh_objects()
+
+        def refresh_batch():
+            if self._stop_event.is_set():
+                return
+            try:
+                deadline = time.monotonic() + 0.003
+                for _ in pending:
+                    if time.monotonic() >= deadline:
+                        run_on_ui_thread(refresh_batch, 16)
+                        return
+            except Exception as e:
+                logger.debug(f"_refresh_loaded_telegram_objects error: {e}")
+
+        refresh_batch()
 
     def _show_profile_bulletin_if_sync_user(self, fragment: Any):
         """Показывает всплывающее меню/плашку снизу (Bulletin) при открытии профиля пользователя или чата SyncProfile
@@ -1928,22 +1936,6 @@ class Plugin(BasePlugin):
         except Exception as e:
             logger.debug(f"_show_profile_bulletin_if_sync_user error: {e}")
 
-    @staticmethod
-    def _safe_get_user(mc: Any, uid: int) -> Any:
-        """Вызывает mc.getUser() с явным java.lang.Long чтобы избежать
-        ClassCastException (Long cannot be cast to Integer) в NotificationCenter.
-        Chaquopy выбирает перегрузку по типу аргумента: Python int → Long;
-        некоторые версии Telegram ожидают long-примитив, другие — Integer.
-        Передача Long гарантирует совместимость с long-перегрузкой."""
-        try:
-            from java.lang import Long as _JLong
-            return mc.getUser(_JLong(uid))
-        except Exception:
-            try:
-                return mc.getUser(uid)
-            except Exception:
-                return None
-
     # ─────────────────────────────────────────────────────────────────────────
 
     def _register_xposed_hooks(self):
@@ -1974,46 +1966,6 @@ class Plugin(BasePlugin):
                                     plugin_self._patch_chat_tl_object(c)
                         except Exception as e:
                             logger.debug(f"PutChatHook error: {e}")
-
-                class PutUsersHook(MethodHook):
-                    def before_hooked_method(self, param):
-                        try:
-                            args = getattr(param, "args", None)
-                            if args and len(args) > 0:
-                                users = args[0]
-                                if users is not None:
-                                    try:
-                                        for u in users:
-                                            if u is not None:
-                                                plugin_self._patch_user_tl_object(u)
-                                    except TypeError:
-                                        u_count = users.size() if hasattr(users, "size") else len(users)
-                                        for i in range(u_count):
-                                            u = users.get(i)
-                                            if u is not None:
-                                                plugin_self._patch_user_tl_object(u)
-                        except Exception as e:
-                            logger.debug(f"PutUsersHook error: {e}")
-
-                class PutChatsHook(MethodHook):
-                    def before_hooked_method(self, param):
-                        try:
-                            args = getattr(param, "args", None)
-                            if args and len(args) > 0:
-                                chats = args[0]
-                                if chats is not None:
-                                    try:
-                                        for c in chats:
-                                            if c is not None:
-                                                plugin_self._patch_chat_tl_object(c)
-                                    except TypeError:
-                                        c_count = chats.size() if hasattr(chats, "size") else len(chats)
-                                        for i in range(c_count):
-                                            c = chats.get(i)
-                                            if c is not None:
-                                                plugin_self._patch_chat_tl_object(c)
-                        except Exception as e:
-                            logger.debug(f"PutChatsHook error: {e}")
 
                 class GetUserFullHook(MethodHook):
                     def after_hooked_method(self, param):
@@ -2062,7 +2014,7 @@ class Plugin(BasePlugin):
                             logger.debug(f"GetChatFullHook error: {e}")
 
                 methods = _get_class_methods(MessagesControllerClass)
-                MC_TARGET_NAMES = {"putUser", "putChat", "putUsers", "putChats", "getUserFull", "getChatFull"}
+                MC_TARGET_NAMES = {"putUser", "putChat", "getUserFull", "getChatFull"}
 
                 for m in methods:
                     try:
@@ -2085,16 +2037,6 @@ class Plugin(BasePlugin):
                             unhook = self.hook_method(m, PutChatHook())
                             if unhook:
                                 self._xposed_unhooks.append(unhook)
-                        elif m_name == "putUsers":
-                            m.setAccessible(True)
-                            unhook = self.hook_method(m, PutUsersHook())
-                            if unhook:
-                                self._xposed_unhooks.append(unhook)
-                        elif m_name == "putChats":
-                            m.setAccessible(True)
-                            unhook = self.hook_method(m, PutChatsHook())
-                            if unhook:
-                                self._xposed_unhooks.append(unhook)
                         elif m_name == "getUserFull":
                             m.setAccessible(True)
                             unhook = self.hook_method(m, GetUserFullHook())
@@ -2108,6 +2050,27 @@ class Plugin(BasePlugin):
                     except Exception as e:
                         logger.debug(f"SyncProfile: hook MessagesController method {m} error: {e}")
 
+            LocaleUtilsClass = _find_class_cached("com.exteragram.messenger.utils.text.LocaleUtils")
+            if LocaleUtilsClass:
+                class LocalPremiumEmojiHook(MethodHook):
+                    def after_hooked_method(self, param):
+                        try:
+                            if plugin_self._extera_local_premium_enabled and not param.getResult():
+                                from org.telegram.messenger import UserConfig
+                                if not UserConfig.getInstance(int(param.args[0])).isPremium():
+                                    param.setResult(True)
+                        except Exception as e:
+                            logger.debug(f"LocalPremiumEmojiHook error: {e}")
+
+                for m in _get_class_methods(LocaleUtilsClass):
+                    try:
+                        if m.getName() == "canUseLocalPremiumEmojis" and len(m.getParameterTypes()) == 1:
+                            unhook = self.hook_method(m, LocalPremiumEmojiHook())
+                            if unhook:
+                                self._xposed_unhooks.append(unhook)
+                            break
+                    except Exception as e:
+                        logger.debug(f"Hook LocaleUtils error: {e}")
             # ── Hook ProfileActivity: добавление плашки SyncProfile в карточку профиля ──
             ProfileActivityClass = find_class("org.telegram.ui.ProfileActivity")
             if ProfileActivityClass:
@@ -2116,6 +2079,9 @@ class Plugin(BasePlugin):
                         try:
                             this_frag = getattr(param, "thisObject", None)
                             if this_frag:
+                                frag_name = getattr(this_frag, "__class__", type(this_frag)).__name__
+                                if "ProfileActivity" not in frag_name:
+                                    return
                                 plugin_self._show_profile_bulletin_if_sync_user(this_frag)
                         except Exception as e:
                             logger.debug(f"ProfileActivityHook error: {e}")
@@ -2157,7 +2123,12 @@ class Plugin(BasePlugin):
                     except Exception as e:
                         logger.debug(f"Hook ChatMessageCell error: {e}")
 
-            log(f"SyncProfile: Установлено {len(self._xposed_unhooks)} хуков.")
+            self._hooks_registered_count = len(self._xposed_unhooks)
+            self._hooks_registration_attempted = True
+            if self._hooks_registered_count == 0:
+                logger.warning("SyncProfile [WARN]: Установлено 0 хуков! Методы MessagesController не найдены.")
+            else:
+                log(f"SyncProfile: Установлено {self._hooks_registered_count} хуков.")
         except Exception as e:
             logger.error(f"SyncProfile: Ошибка регистрации хуков: {e}")
 
@@ -2165,9 +2136,10 @@ class Plugin(BasePlugin):
         for unhook in self._xposed_unhooks:
             try:
                 self.unhook_method(unhook)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.debug(f"SyncProfile: unhook error: {e}")
         self._xposed_unhooks.clear()
+        self._hooks_registered_count = 0
 
     def _initial_background_sync(self):
         # 0.5s — достаточно чтобы UI успел отрисовать первый кадр,
@@ -2186,17 +2158,10 @@ class Plugin(BasePlugin):
             await self._async_sync_delta_updates(show_bulletin=False)
 
     @staticmethod
-    def _trim_cache(cache: dict, max_size: int):
-        """Баг 4: LRU-like trim — удаляем старые записи если кэш вырос сверх лимита.
-        Простой FIFO (dict сохраняет порядок вставки с Python 3.7+)."""
-        if len(cache) > max_size:
-            overflow = len(cache) - max_size
-            try:
-                keys_to_del = list(cache.keys())[:overflow]
-                for k in keys_to_del:
-                    cache.pop(k, None)
-            except Exception:
-                pass
+    def _trim_cache(cache: Union[dict, set], max_size: int):
+        """Баг 4: LRU/FIFO-like trim — удаляем старые записи если кэш вырос сверх лимита.
+        Простой FIFO (dict сохраняет порядок вставки с Python 3.7+, set удаляет overflow элементов)."""
+        _trim_cache(cache, max_size)
 
     def _get_sync_interval_seconds(self) -> int:
         idx = _safe_int(self.get_setting("auto_sync_interval", 1), 1)
@@ -2206,28 +2171,20 @@ class Plugin(BasePlugin):
         return 120
 
     def _trim_memory_caches(self):
-        """Периодическая очистка кэшей памяти для предотвращения утечек при долгой сессии."""
+        """Периодическая частичная FIFO-очистка кэшей памяти для предотвращения утечек и провалов кэша."""
         global _PATCHED_MSGS, _USER_CLASS_CACHE, _CHAT_CLASS_CACHE, _FIND_CLASS_CACHE
         self._trim_cache(_emoji_status_cache, 200)
         self._trim_cache(_peer_color_cache, 200)
         self._trim_cache(_EMOJI_DOC_ID_CACHE, 500)
-        if len(self._video_checked_uids) > 1000:
-            self._video_checked_uids = set()
-            self._video_avatar_uids = set()
-        if len(self._video_checked_chat_ids) > 500:
-            self._video_checked_chat_ids = set()
-        if len(self._handled_uids) > 1000:
-            self._handled_uids = set()
-        if len(self._handled_cids) > 500:
-            self._handled_cids = set()
-        if len(_PATCHED_MSGS) > 2000:
-            _PATCHED_MSGS = set()
-        if len(_USER_CLASS_CACHE) > 100:
-            _USER_CLASS_CACHE = {}
-        if len(_CHAT_CLASS_CACHE) > 100:
-            _CHAT_CLASS_CACHE = {}
-        if len(_FIND_CLASS_CACHE) > 200:
-            _FIND_CLASS_CACHE = {}
+        self._trim_cache(self._video_checked_uids, 1000)
+        self._trim_cache(self._video_avatar_uids, 1000)
+        self._trim_cache(self._video_checked_chat_ids, 500)
+        self._trim_cache(self._handled_uids, 1000)
+        self._trim_cache(self._handled_cids, 500)
+        self._trim_cache(_PATCHED_MSGS, 2000)
+        self._trim_cache(_USER_CLASS_CACHE, 100)
+        self._trim_cache(_CHAT_CLASS_CACHE, 100)
+        self._trim_cache(_FIND_CLASS_CACHE, 200)
 
     def _keep_alive_sync_loop(self):
         """Синхронный keep-alive loop. Использует threading.Event.wait() вместо
@@ -2262,6 +2219,26 @@ class Plugin(BasePlugin):
                     self._consecutive_errors = min(self._consecutive_errors + 1, 3)
             self._trim_memory_caches()
 
+    def _create_http_connection(
+        self,
+        timeout: float = 8.0,
+    ) -> Tuple[Union[http.client.HTTPSConnection, http.client.HTTPConnection], str]:
+        """Создает и возвращает переиспользуемое HTTPS/HTTP соединение и базовый путь URL."""
+        if ALLOW_CUSTOM_SERVER_CONFIG:
+            server_url = self.get_setting("server_url", DEFAULT_SERVER_URL).rstrip("/")
+        else:
+            server_url = DEFAULT_SERVER_URL.rstrip("/")
+        parsed = urllib.parse.urlparse(server_url)
+        scheme = (parsed.scheme or "https").lower()
+        host = parsed.hostname or parsed.netloc or urllib.parse.urlparse(DEFAULT_SERVER_URL).hostname
+        port = parsed.port
+        base_path = parsed.path.rstrip("/") if parsed.path else ""
+        if scheme == "http":
+            conn = http.client.HTTPConnection(host, port=port, timeout=timeout)
+        else:
+            conn = http.client.HTTPSConnection(host, port=port, timeout=timeout)
+        return conn, base_path
+
     def _api_request(
         self,
         method: str,
@@ -2271,8 +2248,10 @@ class Plugin(BasePlugin):
         timeout: float = 8.0,
         retries: int = 0,
         backoff_factor: float = 0.5,
+        connection: Optional[Union[http.client.HTTPConnection, http.client.HTTPSConnection]] = None,
     ) -> Tuple[int, Optional[Any], Optional[str]]:
         """Единый метод выполнения HTTP-запросов к серверу синхронизации с retry и backoff.
+        Поддерживает переиспользование connection (HTTP/HTTPS Keep-Alive) и сжатие gzip.
         Возвращает кортеж: (status_code, parsed_data_or_none, error_message_or_none).
         """
         if ALLOW_CUSTOM_SERVER_CONFIG:
@@ -2286,6 +2265,7 @@ class Plugin(BasePlugin):
         headers = {
             "User-Agent": f"SyncProfile/{__version__}",
             "Cookie": f"{COOKIE_NAME}={cookie_val}",
+            "Accept-Encoding": "gzip",
         }
         if custom_headers:
             headers.update(custom_headers)
@@ -2301,31 +2281,92 @@ class Plugin(BasePlugin):
 
         while attempt < max_attempts:
             attempt += 1
-            try:
-                req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method.upper())
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if connection is not None:
+                try:
+                    parsed_url = urllib.parse.urlparse(server_url)
+                    base_path = parsed_url.path.rstrip("/") if parsed_url.path else ""
+                    req_path = f"{base_path}/{path.lstrip('/')}"
+                    connection.request(method.upper(), req_path, body=data_bytes, headers=headers)
+                    resp = connection.getresponse()
                     status = resp.status
-                    body = resp.read().decode("utf-8")
+                    raw_bytes = resp.read()
+
+                    # Распаковка gzip при наличии сжатия
+                    content_encoding = (
+                        resp.getheader("Content-Encoding", "").lower()
+                        if hasattr(resp, "getheader")
+                        else ""
+                    )
+                    if content_encoding == "gzip" or (len(raw_bytes) >= 2 and raw_bytes[:2] == b"\x1f\x8b"):
+                        try:
+                            raw_bytes = gzip.decompress(raw_bytes)
+                        except Exception:
+                            pass
+                    body = raw_bytes.decode("utf-8", errors="replace")
                     parsed = None
                     if body.strip():
                         try:
                             parsed = json.loads(body)
                         except Exception:
                             parsed = body
-                    return (status, parsed, None)
-            except urllib.error.HTTPError as he:
-                last_error = f"HTTP {he.code}"
-                logger.debug(f"_api_request {method} {url} HTTP error: {he.code}")
-                # HTTP 304, 400, 401, 403, 404 не требуют повтора
-                if he.code in (304, 400, 401, 403, 404):
-                    return (he.code, None, last_error)
-                if attempt < max_attempts:
-                    time.sleep(backoff_factor * (2 ** (attempt - 1)))
-            except Exception as e:
-                last_error = str(e)
-                logger.debug(f"_api_request {method} {url} error (attempt {attempt}/{max_attempts}): {e}")
-                if attempt < max_attempts:
-                    time.sleep(backoff_factor * (2 ** (attempt - 1)))
+
+                    if status in (304, 400, 401, 403, 404):
+                        return (status, None, f"HTTP {status}")
+                    if status < 400:
+                        return (status, parsed, None)
+                    last_error = f"HTTP {status}"
+                    if attempt < max_attempts:
+                        time.sleep(backoff_factor * (2 ** (attempt - 1)))
+                except Exception as e:
+                    last_error = str(e)
+                    logger.debug(f"_api_request {method} {url} conn error (attempt {attempt}/{max_attempts}): {e}")
+                    try:
+                        connection.close()
+                    except Exception:
+                        pass
+                    if attempt < max_attempts:
+                        time.sleep(backoff_factor * (2 ** (attempt - 1)))
+            else:
+                try:
+                    req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method.upper())
+                    with urllib.request.urlopen(req, timeout=timeout) as resp:
+                        status = resp.status
+                        raw_bytes = resp.read()
+                        if isinstance(raw_bytes, bytes):
+                            content_encoding = (
+                                resp.headers.get("Content-Encoding", "").lower()
+                                if hasattr(resp, "headers") and hasattr(resp.headers, "get")
+                                else ""
+                            )
+                            if content_encoding == "gzip" or (len(raw_bytes) >= 2 and raw_bytes[:2] == b"\x1f\x8b"):
+                                try:
+                                    raw_bytes = gzip.decompress(raw_bytes)
+                                except Exception:
+                                    pass
+                            body = raw_bytes.decode("utf-8", errors="replace")
+                        else:
+                            body = str(raw_bytes)
+
+                        parsed = None
+                        if body.strip():
+                            try:
+                                parsed = json.loads(body)
+                            except Exception:
+                                parsed = body
+                        return (status, parsed, None)
+                except urllib.error.HTTPError as he:
+                    last_error = f"HTTP {he.code}"
+                    logger.debug(f"_api_request {method} {url} HTTP error: {he.code}")
+                    # HTTP 304, 400, 401, 403, 404 не требуют повтора
+                    if he.code in (304, 400, 401, 403, 404):
+                        return (he.code, None, last_error)
+                    if attempt < max_attempts:
+                        time.sleep(backoff_factor * (2 ** (attempt - 1)))
+                except Exception as e:
+                    last_error = str(e)
+                    logger.debug(f"_api_request {method} {url} error (attempt {attempt}/{max_attempts}): {e}")
+                    if attempt < max_attempts:
+                        time.sleep(backoff_factor * (2 ** (attempt - 1)))
 
         return (0, None, last_error or "Network error")
 
@@ -2455,26 +2496,26 @@ class Plugin(BasePlugin):
                 chats_map = self._parse_items_map(data.get("chats", {}) if isinstance(data, dict) else {}, is_chat=True)
                 new_ts = (data.get("sync_time") or data.get("server_time") or data.get("timestamp")) if isinstance(data, dict) else int(time.time())
 
-                if profiles_map or chats_map:
-                    with self._sync_lock:
-                        for u_id, p in profiles_map.items():
-                            self._profiles_cache[u_id] = p
-                            self._cache_dirty = True
-                        for c_id, c in chats_map.items():
-                            self._chats_cache[c_id] = c
-                            self._cache_dirty = True
+                with self._sync_lock:
+                    updated_uids = {uid for uid, profile in profiles_map.items() if self._profiles_cache.get(uid) != profile}
+                    updated_cids = {cid for cid, chat in chats_map.items() if self._chats_cache.get(cid) != chat}
+                    for uid in updated_uids:
+                        self._profiles_cache[uid] = profiles_map[uid]
+                    for cid in updated_cids:
+                        self._chats_cache[cid] = chats_map[cid]
+                    if updated_uids or updated_cids:
+                        self._cache_dirty = True
+                        self._update_snapshot_partial(updated_uids=updated_uids, updated_cids=updated_cids)
 
-                    self._update_snapshot_partial(updated_uids=set(profiles_map.keys()), updated_cids=set(chats_map.keys()))
-                    self.set_setting("_last_sync_timestamp", new_ts, reload_settings=False)
+                self.set_setting("_last_sync_timestamp", new_ts, reload_settings=False)
+                if updated_uids or updated_cids:
                     self._save_local_profiles_cache()
-                    run_on_ui_thread(self._refresh_loaded_telegram_objects)
+                    run_on_ui_thread(lambda: self._refresh_loaded_telegram_objects(updated_uids, updated_cids))
 
                     if show_bulletin:
-                        bulletins.show_success(f"Получено обновлений: {len(profiles_map)} профилей, {len(chats_map)} чатов!")
-                else:
-                    self.set_setting("_last_sync_timestamp", new_ts, reload_settings=False)
-                    if show_bulletin:
-                        bulletins.show_info("Изменений нет — профили актуальны.")
+                        bulletins.show_success(f"Получено обновлений: {len(updated_uids)} профилей, {len(updated_cids)} чатов!")
+                elif show_bulletin:
+                    bulletins.show_info("Изменений нет — профили актуальны.")
             else:
                 if show_bulletin and err:
                     bulletins.show_error(f"Ошибка проверки обновлений: {err}")
@@ -2486,13 +2527,11 @@ class Plugin(BasePlugin):
             with self._sync_op_lock:
                 self._sync_in_progress = False
 
-    def _apply_all_to_all_accounts(self):
+    def _apply_all_to_all_accounts(self, force: bool = False):
         """Обновляет TL-объекты собственных аккаунтов (цвет, premium, эмодзи).
         Тяжёлая работа (чтение настроек) — в background-потоке.
         UI-часть: только getCurrentUser() + прямая запись полей.
-        mc.getUser() не вызывается — он триггерит NotificationCenter с Long uid
-        что ломает DialogsActivity и выбрасывает в «Все чаты».
-        Хуки на getUser автоматически патчат остальных пользователей.
+        Для загруженных пользователей и чатов используется кэш контроллера.
         """
         plugin_self = self
 
@@ -2502,6 +2541,7 @@ class Plugin(BasePlugin):
                 active_accs = plugin_self._get_active_accounts_data()
                 patches = []  # list of (acc_idx, uid, nc, nbg, prc, pbg, em_id, prem)
                 any_changed = False
+                updated_uids = set()
 
                 for acc_info in active_accs:
                     acc_idx = acc_info.get("acc_idx", 0)
@@ -2510,8 +2550,10 @@ class Plugin(BasePlugin):
                         continue
                     slot_p = plugin_self._get_profile_dict_for_slot(acc_idx, my_uid)
                     with plugin_self._sync_lock:
-                        plugin_self._profiles_cache[my_uid] = slot_p
-                        plugin_self._cache_dirty = True
+                        if force or plugin_self._profiles_cache.get(my_uid) != slot_p:
+                            plugin_self._profiles_cache[my_uid] = slot_p
+                            plugin_self._cache_dirty = True
+                            updated_uids.add(my_uid)
 
                     nc  = _safe_int(slot_p.get("name_color", 0))
                     nbg = _safe_int(slot_p.get("name_bg_emoji_id", 0))
@@ -2527,28 +2569,33 @@ class Plugin(BasePlugin):
                         cached_tuple = plugin_self._own_apply_cache.get(my_uid)
                         if cached_tuple != patch_tuple:
                             any_changed = True
+                            updated_uids.add(my_uid)
                             plugin_self._own_apply_cache[my_uid] = patch_tuple
 
                 # Обновляем кэш UID собственных аккаунтов
                 plugin_self._own_uids_cache = {acc["user_id"] for acc in active_accs if acc.get("user_id", 0) > 0}
 
-                plugin_self._update_snapshot_partial({p[1] for p in patches})
+                if not updated_uids and not force:
+                    return
+                if updated_uids:
+                    plugin_self._update_snapshot_partial(updated_uids)
 
                 def ui_apply(patches=patches, any_changed=any_changed):
                     try:
                         from org.telegram.messenger import UserConfig
-                        if any_changed:
-                            for acc_idx, my_uid, nc, nbg, prc, pbg, em_id, prem in patches:
-                                try:
-                                    u_cfg = UserConfig.getInstance(acc_idx)
-                                    if not u_cfg or not u_cfg.isClientActivated():
-                                        continue
-                                    curr_u = u_cfg.getCurrentUser()
-                                    if curr_u:
-                                        plugin_self._patch_user_tl_object(curr_u)
-                                except Exception:
-                                    pass
-                        plugin_self._refresh_loaded_telegram_objects()
+                        for acc_idx, my_uid, nc, nbg, prc, pbg, em_id, prem in patches:
+                            try:
+                                if my_uid not in updated_uids:
+                                    continue
+                                u_cfg = UserConfig.getInstance(acc_idx)
+                                if not u_cfg or not u_cfg.isClientActivated():
+                                    continue
+                                curr_u = u_cfg.getCurrentUser()
+                                if curr_u:
+                                    plugin_self._patch_user_tl_object(curr_u)
+                            except Exception:
+                                pass
+                        plugin_self._refresh_loaded_telegram_objects(None if force else updated_uids, None if force else set())
                     except Exception as e:
                         log(f"SyncProfile: _apply_all ui_apply error: {e}")
 
@@ -2635,41 +2682,46 @@ class Plugin(BasePlugin):
         def worker():
             success_count = 0
             errors = []
+            conn = None
+            try:
+                conn, _ = self._create_http_connection(timeout=5.0)
+            except Exception as e:
+                logger.debug(f"Failed to create persistent connection for push_all_accounts: {e}")
+                conn = None
 
-            def _push_single_acc(acc_info):
-                acc_idx = acc_info["acc_idx"]
-                uid = acc_info["user_id"]
-                name = acc_info["name"]
-                payload = self._get_profile_dict_for_slot(acc_idx, uid)
-                try:
-                    status, data, err = self._api_request(
-                        "POST",
-                        "api/profile",
-                        payload=payload,
-                        timeout=5.0,
-                        retries=1,
-                        backoff_factor=0.5,
-                    )
-                    return acc_info, status, data, err, payload, None
-                except Exception as e:
-                    return acc_info, 0, None, None, payload, e
+            try:
+                for acc_info in active_accs:
+                    acc_idx = acc_info["acc_idx"]
+                    uid = acc_info["user_id"]
+                    name = acc_info["name"]
+                    payload = self._get_profile_dict_for_slot(acc_idx, uid)
+                    status, data, err = 0, None, None
+                    try:
+                        status, data, err = self._api_request(
+                            "POST",
+                            "api/profile",
+                            payload=payload,
+                            timeout=5.0,
+                            retries=1,
+                            backoff_factor=0.5,
+                            connection=conn,
+                        )
+                    except Exception as e:
+                        err = str(e)
 
-            from concurrent.futures import ThreadPoolExecutor
-            with ThreadPoolExecutor(max_workers=min(len(active_accs), 4)) as executor:
-                results = list(executor.map(_push_single_acc, active_accs))
-
-            for acc_info, status, data, err, payload, exc in results:
-                name = acc_info["name"]
-                uid = acc_info["user_id"]
-                if exc is not None:
-                    errors.append(f"{name}: {str(exc)[:30]}")
-                elif status == 200:
-                    success_count += 1
-                    with self._sync_lock:
-                        self._profiles_cache[uid] = payload
-                        self._cache_dirty = True
-                else:
-                    errors.append(f"{name}: {err or f'HTTP {status}'}")
+                    if status == 200:
+                        success_count += 1
+                        with self._sync_lock:
+                            self._profiles_cache[uid] = payload
+                            self._cache_dirty = True
+                    else:
+                        errors.append(f"{name}: {err or f'HTTP {status}'}")
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
 
             if success_count > 0:
                 self._update_snapshot()
@@ -2769,7 +2821,6 @@ class Plugin(BasePlugin):
                             if str(uid_str).isdigit():
                                 self._profiles_cache[int(uid_str)] = p_data
                 self._update_snapshot()
-                run_on_ui_thread(self._refresh_loaded_telegram_objects)
         except Exception as e:
             logger.error(f"Load cache error: {e}")
 
@@ -3452,9 +3503,9 @@ class Plugin(BasePlugin):
                 key="extera_local_premium",
                 text="Локальный Premium (exteraGram)",
                 default=True,
-                subtext="Разблокирует кастомные эмодзи в клавиатуре, премиум-стикеры, реакции и повышенные лимиты",
+                subtext="Разблокирует кастомные эмодзи в клавиатуре и при отправке",
                 icon="msg_premium",
-                on_change=lambda val: (setattr(self, "_extera_local_premium_enabled", bool(val)), run_on_ui_thread(self._apply_all_to_all_accounts)),
+                on_change=lambda val: setattr(self, "_extera_local_premium_enabled", bool(val)),
             ),
             Switch(
                 key="show_syncprofile_badge_in_about",
@@ -3471,14 +3522,14 @@ class Plugin(BasePlugin):
                     key="server_url",
                     text="URL сервера",
                     default=DEFAULT_SERVER_URL,
-                    subtext="Адрес сервера (https://sync.efn.mom)",
+                    subtext=f"Адрес сервера ({DEFAULT_SERVER_URL})",
                     icon="msg_link",
                 ),
                 Input(
                     key="custom_cookie",
                     text="Секретный токен Cookie",
                     default=DEFAULT_SECRET_COOKIE,
-                    subtext="Ключ авторизации для доступа к sync.efn.mom",
+                    subtext="Ключ авторизации для доступа к серверу синхронизации",
                     icon="msg_secret",
                 ),
             ])
@@ -3508,7 +3559,8 @@ class Plugin(BasePlugin):
             ),
         ])
 
-        active_accs = self._get_active_accounts_data()
+        # При открытии настроек всегда принудительно запрашиваем актуальный список аккаунтов
+        active_accs = self._get_active_accounts_data(force=True)
 
         for acc_info in active_accs:
             acc_idx = acc_info.get("acc_idx", 0)
@@ -3625,7 +3677,7 @@ class Plugin(BasePlugin):
                 if my_uid > 0:
                     self._profiles_cache[my_uid] = self._get_profile_dict_for_slot(acc_idx, my_uid)
         self._update_snapshot()
-        self._apply_all_to_all_accounts()
+        self._apply_all_to_all_accounts(force=True)
         bulletins.show_info("Локальный кэш очищен. Загрузка базы с сервера...")
 
         threading.Thread(
@@ -3633,4 +3685,3 @@ class Plugin(BasePlugin):
             kwargs={"show_bulletin": True, "force_clean": True},
             daemon=True,
         ).start()
-

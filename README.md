@@ -1,14 +1,14 @@
 # ⭐ SyncProfile — Синхронизация профилей для AyuGram и exteraGram
 
-[![Version](https://img.shields.io/badge/version-10.3.27-blue.svg?style=for-the-badge)](https://github.com/Kukuryzen666/SyncProfile/releases/latest)
+[![Version](https://img.shields.io/badge/version-10.3.31-blue.svg?style=for-the-badge)](https://github.com/Kukuryzen666/SyncProfile/releases/latest)
 [![Clients](https://img.shields.io/badge/Clients-AyuGram%20%7C%20exteraGram-8A2BE2.svg?style=for-the-badge)](https://github.com/Kukuryzen666/SyncProfile)
-[![Server](https://img.shields.io/badge/Server-sync.efn.mom-0088cc.svg?style=for-the-badge)](https://sync.efn.mom)
+[![Server](https://img.shields.io/badge/Server-sync.six--seven.win-0088cc.svg?style=for-the-badge)](https://sync.six-seven.win)
 
 **SyncProfile** — плагин для Telegram-клиентов (**AyuGram** и **exteraGram**), разработанный на базе [exteraGram Plugin SDK](https://plugins.exteragram.app/docs) и [ZwyLib](https://github.com/Zwyx/ZwyLib).
 
 Плагин позволяет синхронизировать и отображать локальные параметры профиля (Telegram Premium, цвет имени и ответов, цвет обложки, анимированные эмодзи-статусы, фоновые узоры и видеоаватары) между пользователями в реальном времени, а также разблокирует отправку кастомных премиум-эмодзи.
 
-> 💡 **Готово к использованию «из коробки»**: плагин уже подключен к бесплатному стабильному серверу `sync.efn.mom`. Никаких серверов настраивать не нужно — просто установите файл в клиент!
+> 💡 Сервер синхронизации по умолчанию — `https://sync.six-seven.win`.
 > 
 > 🛠️ *Желаете поднять свой приватный бэкенд? Ознакомьтесь с [SyncProfile-Selfhosted](https://github.com/Kukuryzen666/SyncProfile-Selfhosted).*
 
@@ -25,7 +25,6 @@
 ### 🔓 Local Premium и кастомные эмодзи (exteraGram & AyuGram)
 - **Отправка премиум-эмодзи из клавиатуры без официальной подписки**: отправляйте любые кастомные эмодзи в сообщения — они не вырезаются сервером Telegram.
 - **Двусторонняя видимость**: кастомные эмодзи, отправленные из exteraGram, отображаются и анимируются в AyuGram, и наоборот.
-- **Премиум-стикеры и расширенные реакции**: разблокировка локальных возможностей Premium-аккаунта.
 
 ### 🔄 Умная синхронизация (Delta-Sync)
 - **Дельта-синхронизация**: плагин запрашивает только новые и изменённые данные, экономя заряд батареи и сетевой трафик.
@@ -44,7 +43,7 @@
 | Версия | Клиент | Назначение |
 | :--- | :--- | :--- |
 | 📥 [**`sync_ayugram.plugin`**](https://github.com/Kukuryzen666/SyncProfile/releases/latest/download/sync_ayugram.plugin) | **AyuGram** | Полная интеграция с нативным `localPremium` и палитрой цветов AyuGram. |
-| 📥 [**`sync_exteragram.plugin`**](https://github.com/Kukuryzen666/SyncProfile/releases/latest/download/sync_exteragram.plugin) | **exteraGram** | Встроенный Local Premium, отправка кастомных эмодзи и повышенные лимиты. |
+| 📥 [**`sync_exteragram.plugin`**](https://github.com/Kukuryzen666/SyncProfile/releases/latest/download/sync_exteragram.plugin) | **exteraGram** | Синхронизация профилей и отправка кастомных эмодзи. |
 | 📥 [**`zwylib.plugin`**](https://github.com/Kukuryzen666/SyncProfile/releases/latest/download/zwylib.plugin) | *Оба клиента* | Вспомогательная библиотека UI/утилит (если не была установлена ранее). |
 
 ### Шаг 2: Установите в Telegram
@@ -68,7 +67,7 @@
 | **Анимированные видеоаватары** | ✅ | ✅ |
 | **Встроенная отправка кастомных эмодзи** | ✅ *(через AyuGram)* | ✅ *(встроенный метод)* |
 | **Мульти-аккаунты (до 4 слотов)** | ✅ | ✅ |
-| **Быстрая Delta-Sync с sync.efn.mom** | ✅ | ✅ |
+| **Быстрая Delta-Sync с sync.six-seven.win** | ✅ | ✅ |
 
 ---
 
