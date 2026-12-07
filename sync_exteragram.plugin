@@ -42,6 +42,12 @@ from ui.settings import (
     Text,
 )
 
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 try:
     import zwylib
     from zwylib import (
@@ -2239,6 +2245,9 @@ class Plugin(BasePlugin):
         else:
             server_url = DEFAULT_SERVER_URL.rstrip("/")
             cookie_val = DEFAULT_SECRET_COOKIE.strip()
+        method = method.upper()
+        if method != "GET" and urllib.parse.urlsplit(server_url).scheme != "https":
+            return (0, None, "HTTPS required")
         url = f"{server_url}/{path.lstrip('/')}"
 
         headers = {
@@ -2257,12 +2266,13 @@ class Plugin(BasePlugin):
         attempt = 0
         max_attempts = max(1, retries + 1)
         last_error = None
+        open_request = urllib.request.urlopen if method == "GET" else urllib.request.build_opener(_NoRedirect()).open
 
         while attempt < max_attempts:
             attempt += 1
             try:
-                req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method.upper())
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
+                with open_request(req, timeout=timeout) as resp:
                     status = resp.status
                     raw_bytes = resp.read()
                     if isinstance(raw_bytes, bytes):
@@ -2291,7 +2301,7 @@ class Plugin(BasePlugin):
                 last_error = f"HTTP {he.code}"
                 logger.debug(f"_api_request {method} {url} HTTP error: {he.code}")
                 # HTTP 304, 400, 401, 403, 404 не требуют повтора
-                if he.code in (304, 400, 401, 403, 404):
+                if he.code in (304, 400, 401, 403, 404) or (method == "POST" and attempt == max_attempts):
                     return (he.code, None, last_error)
                 if attempt < max_attempts:
                     time.sleep(backoff_factor * (2 ** (attempt - 1)))
@@ -2558,6 +2568,68 @@ class Plugin(BasePlugin):
                 bulletins.show_info("Бот SyncProfile пока недоступен.")
                 return
             run_on_ui_thread(lambda: open_link(username))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _confirm_profile_owner(self, uid: int) -> None:
+        code_key = f"_profile_verification_code_{uid}"
+        code = str(self.get_setting(code_key, "")).strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{24}", code):
+            bulletins.show_error("Вставьте код подтверждения из бота SyncProfile.")
+            return
+        self.set_setting(code_key, "", reload_settings=False)
+
+        def worker():
+            status, data, _ = self._api_request("POST", "api/auth", payload={"user_id": uid, "code": code})
+            token = data.get("write_token") if isinstance(data, dict) else None
+            if status == 200 and isinstance(token, str) and re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
+                self.set_setting(f"_profile_write_token_{uid}", token, reload_settings=False)
+                bulletins.show_success("Аккаунт подтверждён. Профиль можно опубликовать.")
+            elif status == 403:
+                bulletins.show_error("Код истёк или принадлежит другому аккаунту. Запросите новый код.")
+            else:
+                bulletins.show_error("Подтверждение SyncProfile пока недоступно.")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _publish_profiles(self, only_uid: Optional[int] = None) -> None:
+        profiles = [
+            (account["name"], self._get_profile_dict_for_slot(account["acc_idx"], account["user_id"]))
+            for account in self._get_active_accounts_data(force=True)
+            if only_uid is None or account["user_id"] == only_uid
+        ]
+        if not profiles:
+            bulletins.show_error("Нет активных аккаунтов для публикации.")
+            return
+
+        def worker():
+            published = 0
+            errors = []
+            for name, profile in profiles:
+                token_key = f"_profile_write_token_{profile['user_id']}"
+                token = self.get_setting(token_key, "")
+                if not token:
+                    errors.append(f"{name} — подтвердите аккаунт.")
+                    continue
+                status, _, _ = self._api_request(
+                    "POST", "api/profile", payload=profile,
+                    custom_headers={"Authorization": f"Bearer {token}"},
+                )
+                if status == 200:
+                    published += 1
+                elif status == 401:
+                    if self.get_setting(token_key, "") == token:
+                        self.set_setting(token_key, "", reload_settings=False)
+                    errors.append(f"{name} — подтвердите аккаунт заново.")
+                else:
+                    errors.append(f"{name} — не удалось опубликовать профиль.")
+            if published:
+                self.sync_delta_updates_from_server(show_bulletin=False)
+            summary = f"Опубликовано: {published}/{len(profiles)}"
+            if errors:
+                bulletins.show_info(summary + "\n" + "\n".join(errors))
+            else:
+                bulletins.show_success(summary)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -3367,11 +3439,17 @@ class Plugin(BasePlugin):
                 on_click=lambda view: self.sync_delta_updates_from_server(show_bulletin=True),
             ),
             Text(
-                text="Изменить профиль в боте",
-                subtext="Цвета, узоры и статус, которые видят другие пользователи SyncProfile",
+                text="Получить код подтверждения",
+                subtext="Открыть бота SyncProfile от нужного Telegram-аккаунта",
                 icon="msg_link",
                 accent=True,
                 on_click=self._open_profile_bot,
+            ),
+            Text(
+                text="Опубликовать все аккаунты",
+                subtext="Отправить настройки подтверждённых профилей",
+                icon="msg_send",
+                on_click=lambda view: self._publish_profiles(),
             ),
             Text(
                 text="🧹 Сбросить кэш и перекачать базу",
@@ -3413,6 +3491,22 @@ class Plugin(BasePlugin):
 
             items.extend([
                 Divider(text=section_title),
+                Input(
+                    key=f"_profile_verification_code_{uid}",
+                    text="Код подтверждения",
+                    default="",
+                    icon="msg_secret",
+                ),
+                Text(
+                    text="Подтвердить аккаунт",
+                    on_click=lambda view, user_id=uid: self._confirm_profile_owner(user_id),
+                ),
+                Text(
+                    text=f"Опубликовать профиль {name}",
+                    icon="msg_send",
+                    accent=True,
+                    on_click=lambda view, user_id=uid: self._publish_profiles(user_id),
+                ),
                 Switch(
                     key=f"slot_{acc_idx}_premium",
                     text=f"Telegram Premium [{name}]",

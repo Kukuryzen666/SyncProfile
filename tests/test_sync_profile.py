@@ -1003,8 +1003,8 @@ class TestSyncProfileVideoAndLogic(unittest.TestCase):
 
             texts = [item[1].get("text", "") for item in items if isinstance(item, tuple) and item[0] == "Text"]
             self.assertTrue(any("Синхронизировать с сервером" in t for t in texts))
-            self.assertIn("Изменить профиль в боте", texts)
-            self.assertFalse(any("Опубликовать" in t for t in texts))
+            self.assertIn("Получить код подтверждения", texts)
+            self.assertIn("Опубликовать все аккаунты", texts)
             self.assertTrue(any("Сбросить кэш" in t for t in texts))
             # Verify duplicate full download button is removed
             self.assertFalse(any("Полная пересинхронизация базы" in t for t in texts))
@@ -2088,6 +2088,28 @@ class TestSyncProfileVideoAndLogic(unittest.TestCase):
                     plugin._api_request.return_value = (200, {"username": invalid}, None)
                     plugin._open_profile_bot(view)
                 browser.Browser.openUrl.assert_not_called()
+
+    def test_confirmed_accounts_publish_with_their_own_tokens(self):
+        for mod_file in ("sync_ayugram.plugin", "sync_exteragram.plugin"):
+            module = load_plugin_module(mod_file)
+            plugin = module.Plugin()
+            plugin._get_active_accounts_data = MagicMock(return_value=[
+                {"user_id": 51, "acc_idx": 0, "name": "A"},
+                {"user_id": 52, "acc_idx": 1, "name": "B"},
+            ])
+            plugin._get_profile_dict_for_slot = lambda idx, uid: {"user_id": uid, "name_color": idx}
+            plugin.sync_delta_updates_from_server = MagicMock()
+            plugin.set_setting("_profile_verification_code_51", "a" * 24)
+            plugin._api_request = MagicMock(side_effect=[(200, {"write_token": "b" * 43}, None), (200, {}, None)])
+            with unittest.mock.patch.object(module.threading, "Thread", side_effect=lambda target, daemon: types.SimpleNamespace(start=target)):
+                plugin._confirm_profile_owner(51)
+                plugin._publish_profiles()
+            self.assertEqual(plugin.get_setting("_profile_verification_code_51"), "")
+            self.assertEqual(plugin._api_request.call_count, 2)
+            self.assertEqual(plugin._api_request.call_args_list[0].kwargs["payload"], {"user_id": 51, "code": "a" * 24})
+            self.assertEqual(plugin._api_request.call_args_list[1].kwargs["payload"]["user_id"], 51)
+            self.assertEqual(plugin._api_request.call_args_list[1].kwargs["custom_headers"], {"Authorization": "Bearer " + "b" * 43})
+            plugin.sync_delta_updates_from_server.assert_called_once_with(show_bulletin=False)
 
     def test_is_user_and_is_chat_fast_paths(self):
         """Тест: fast-path классификация TL_user, TL_chat, TL_channel без рефлексии."""
